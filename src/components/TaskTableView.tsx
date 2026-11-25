@@ -1,161 +1,106 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useMemo, useState } from 'react';
+import { Bell, CheckCircle2, MessageSquare, Search, Trash2, X } from 'lucide-react';
+import { useApp } from '../context/AppContext';
 import {
-  Archive,
-  ArrowDown,
-  ArrowUp,
-  ArrowUpDown,
-  Bell,
-  CheckCircle2,
-  Copy,
-  Edit3,
-  LayoutList,
-  MessageSquare,
-  Plus,
-  RotateCcw,
-  Search,
-  Table2,
-  Trash2,
-} from 'lucide-react';
-import { useWorkspace } from '../context/WorkspaceContext';
-import {
-  IMPORTANCE_LEVELS,
-  TASK_STATUSES,
+  IMPORTANCE_OPTIONS,
+  STATUS_OPTIONS,
   type Importance,
   type Task,
-  type TaskLayoutMode,
   type TaskStatus,
 } from '../types';
 import {
-  filterAndSortTasks,
-  formatDateByPreference,
+  filterTasks,
+  formatDateShort,
+  formatDateTimeShort,
+  getLocalYmd,
   isTaskOverdue,
-  type TaskSortConfig,
 } from '../utils/taskLogic';
-import { Avatar } from './Avatar';
-import { ImportanceLabel, ImportanceSelect, StatusSelect } from './StatusControls';
 
 interface TaskTableViewProps {
-  title: string;
-  subtitle: string;
-  tasks: Task[];
-  initialProjectId?: string;
-  onCreateTask: () => void;
-  onSelectTask: (task: Task) => void;
-  onEditTask: (task: Task) => void;
+  mode: 'all' | 'mine';
+  highlightedTaskId: string | null;
+  onOpenComments: (task: Task) => void;
+  onOpenReminder: (task: Task) => void;
 }
 
-const DEFAULT_COL_WIDTHS = {
-  select: 36,
-  sr: 56,
-  task: 224,
-  importance: 98,
-  createdBy: 108,
-  createdOn: 124,
-  assignedTo: 132,
-  dueDate: 112,
-  status: 138,
-  comments: 78,
-  reminder: 104,
-  actions: 116,
+const IMPORTANCE_CLASS: Record<Importance, string> = {
+  High: 'text-red-700 bg-red-50 border-red-200 dark:text-red-300 dark:bg-red-950/50 dark:border-red-900',
+  Medium: 'text-orange-700 bg-orange-50 border-orange-200 dark:text-orange-300 dark:bg-orange-950/50 dark:border-orange-900',
+  Low: 'text-emerald-700 bg-emerald-50 border-emerald-200 dark:text-emerald-300 dark:bg-emerald-950/50 dark:border-emerald-900',
+};
+
+const STATUS_CLASS: Record<TaskStatus, string> = {
+  Pending: 'text-orange-700 bg-orange-50 border-orange-200 dark:text-orange-300 dark:bg-orange-950/50 dark:border-orange-900',
+  'In Progress': 'text-blue-700 bg-blue-50 border-blue-200 dark:text-blue-300 dark:bg-blue-950/50 dark:border-blue-900',
+  'On Hold': 'text-slate-700 bg-slate-100 border-slate-200 dark:text-slate-300 dark:bg-slate-800 dark:border-slate-700',
+  Completed: 'text-emerald-700 bg-emerald-50 border-emerald-200 dark:text-emerald-300 dark:bg-emerald-950/50 dark:border-emerald-900',
 };
 
 export const TaskTableView: React.FC<TaskTableViewProps> = ({
-  title,
-  subtitle,
-  tasks,
-  initialProjectId = 'ALL',
-  onCreateTask,
-  onSelectTask,
-  onEditTask,
+  mode,
+  highlightedTaskId,
+  onOpenComments,
+  onOpenReminder,
 }) => {
-  const {
-    members,
-    projects,
-    settings,
-    updateTask,
-    duplicateTask,
-    archiveTask,
-    deleteTask,
-    bulkUpdateTasks,
-    bulkDeleteTasks,
-  } = useWorkspace();
+  const { user, employees, tasks, comments, updateTask, deleteTask } = useApp();
+  const activeEmployees = useMemo(() => employees.filter((e) => e.active), [employees]);
 
-  const [layout, setLayout] = useState<TaskLayoutMode>('table');
   const [search, setSearch] = useState('');
-  const [projectFilter, setProjectFilter] = useState<string>(initialProjectId);
-  const [assigneeFilter, setAssigneeFilter] = useState<string>('ALL');
+  const [employeeFilter, setEmployeeFilter] = useState('ALL');
   const [importanceFilter, setImportanceFilter] = useState<Importance | 'ALL'>('ALL');
   const [statusFilter, setStatusFilter] = useState<TaskStatus | 'ALL'>('ALL');
-  const [sort, setSort] = useState<TaskSortConfig>({ field: 'serialNumber', direction: 'asc' });
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [dateFilter, setDateFilter] = useState('');
+
   const [editingTitleId, setEditingTitleId] = useState<string | null>(null);
   const [editingTitleDraft, setEditingTitleDraft] = useState('');
-  const [editingDueDateId, setEditingDueDateId] = useState<string | null>(null);
-  const [colWidths, setColWidths] = useState(DEFAULT_COL_WIDTHS);
+  const [editingDateId, setEditingDateId] = useState<string | null>(null);
 
-  const resizingRef = useRef<{ col: keyof typeof DEFAULT_COL_WIDTHS; startX: number; startW: number } | null>(null);
+  const baseTasks = useMemo(() => {
+    if (mode === 'mine' && user) {
+      return tasks.filter((t) => t.assignedTo === user.id || t.createdBy === user.id);
+    }
+    return tasks;
+  }, [mode, tasks, user]);
 
   const filteredTasks = useMemo(
     () =>
-      filterAndSortTasks(
-        tasks,
-        {
-          search,
-          projectId: projectFilter,
-          assigneeUid: assigneeFilter,
-          importance: importanceFilter,
-          status: statusFilter,
-        },
-        sort
-      ),
-    [tasks, search, projectFilter, assigneeFilter, importanceFilter, statusFilter, sort]
+      filterTasks(baseTasks, {
+        search,
+        employeeId: employeeFilter,
+        importance: importanceFilter,
+        status: statusFilter,
+        dueDate: dateFilter,
+      }),
+    [baseTasks, search, employeeFilter, importanceFilter, statusFilter, dateFilter]
   );
 
-  const projectMap = useMemo(() => new Map(projects.map((p) => [p.id, p])), [projects]);
-  const memberMap = useMemo(() => new Map(members.map((m) => [m.uid, m])), [members]);
-
-  const toggleSort = (field: TaskSortConfig['field']) => {
-    setSort((prev) =>
-      prev.field === field
-        ? { field, direction: prev.direction === 'asc' ? 'desc' : 'asc' }
-        : { field, direction: 'asc' }
-    );
-  };
-
-  const startResize = (col: keyof typeof DEFAULT_COL_WIDTHS, e: React.MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    resizingRef.current = { col, startX: e.clientX, startW: colWidths[col] };
-    const onMove = (ev: MouseEvent) => {
-      if (!resizingRef.current) return;
-      const delta = ev.clientX - resizingRef.current.startX;
-      const nextWidth = Math.max(60, Math.min(480, resizingRef.current.startW + delta));
-      setColWidths((prev) => ({ ...prev, [resizingRef.current!.col]: nextWidth }));
-    };
-    const onUp = () => {
-      resizingRef.current = null;
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
-    };
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
-  };
-
-  const allSelected = filteredTasks.length > 0 && filteredTasks.every((t) => selectedIds.includes(t.id));
-
-  const toggleSelectAll = () => {
-    if (allSelected) {
-      setSelectedIds([]);
-    } else {
-      setSelectedIds(filteredTasks.map((t) => t.id));
+  const commentCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const c of comments) {
+      map.set(c.taskId, (map.get(c.taskId) || 0) + 1);
     }
+    return map;
+  }, [comments]);
+
+  const todayYmd = getLocalYmd();
+  const hasFilters = Boolean(
+    search || employeeFilter !== 'ALL' || importanceFilter !== 'ALL' || statusFilter !== 'ALL' || dateFilter
+  );
+
+  const clearFilters = () => {
+    setSearch('');
+    setEmployeeFilter('ALL');
+    setImportanceFilter('ALL');
+    setStatusFilter('ALL');
+    setDateFilter('');
   };
 
-  const toggleSelectOne = (id: string) => {
-    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));
-  };
+  const canEditTask = (task: Task) =>
+    user?.role === 'Admin' || task.createdBy === user?.id || task.assignedTo === user?.id || !task.assignedTo;
 
-  const commitInlineTitle = async (task: Task) => {
+  const canDeleteTask = (task: Task) => user?.role === 'Admin' || task.createdBy === user?.id;
+
+  const commitTitle = async (task: Task) => {
     const clean = editingTitleDraft.trim();
     setEditingTitleId(null);
     if (clean && clean !== task.title) {
@@ -163,598 +108,482 @@ export const TaskTableView: React.FC<TaskTableViewProps> = ({
     }
   };
 
-  const renderSortIcon = (field: TaskSortConfig['field']) => {
-    if (sort.field !== field) return <ArrowUpDown className="w-3 h-3 opacity-40" />;
-    return sort.direction === 'asc' ? (
-      <ArrowUp className="w-3 h-3 text-[#6366F1]" />
-    ) : (
-      <ArrowDown className="w-3 h-3 text-[#6366F1]" />
-    );
-  };
-
-  const now = new Date();
-
   return (
-    <div className="space-y-4">
-      {/* Header & Layout Switcher */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold tracking-tight text-[#101828] dark:text-slate-50">{title}</h1>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-            {subtitle} · {filteredTasks.length} shown
-          </p>
+    <div className="space-y-3">
+      {/* Header + Compact Search & Filter Bar */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+        <div className="flex items-baseline gap-2.5">
+          <h1 className="text-lg font-bold tracking-tight text-[#101828] dark:text-slate-50">
+            {mode === 'mine' ? 'My Tasks' : 'All Tasks'}
+          </h1>
+          <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+            {filteredTasks.length} {filteredTasks.length === 1 ? 'task' : 'tasks'}
+          </span>
         </div>
-        <div className="flex items-center gap-2 self-start sm:self-auto">
-          <div className="hidden md:flex items-center p-1 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-            <button
-              type="button"
-              onClick={() => setLayout('table')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
-                layout === 'table'
-                  ? 'bg-white dark:bg-[#101828] text-[#101828] dark:text-white shadow-xs'
-                  : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
-              }`}
-            >
-              <Table2 className="w-3.5 h-3.5" />
-              Table
-            </button>
-            <button
-              type="button"
-              onClick={() => setLayout('list')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
-                layout === 'list'
-                  ? 'bg-white dark:bg-[#101828] text-[#101828] dark:text-white shadow-xs'
-                  : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
-              }`}
-            >
-              <LayoutList className="w-3.5 h-3.5" />
-              List
-            </button>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative w-full sm:w-56">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="search"
+              aria-label="Search tasks"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search tasks..."
+              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 pl-8 pr-2.5 py-1.5 text-xs text-[#101828] dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#4F46E5]"
+            />
           </div>
 
-          <button
-            type="button"
-            onClick={onCreateTask}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#6366F1] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#4F46E5] transition-colors whitespace-nowrap shrink-0"
+          <select
+            aria-label="Filter by employee"
+            value={employeeFilter}
+            onChange={(e) => setEmployeeFilter(e.target.value)}
+            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs text-slate-700 dark:text-slate-200"
           >
-            <Plus className="w-4 h-4" />
-            New Task
-          </button>
-        </div>
-      </div>
+            <option value="ALL">All Employees</option>
+            {employees.map((emp) => (
+              <option key={emp.id} value={emp.id}>
+                {emp.name}
+              </option>
+            ))}
+          </select>
 
-      {/* Filter & Search Bar */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#101828] p-3 flex flex-wrap items-center gap-2.5">
-        <div className="relative flex-1 min-w-[200px]">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <select
+            aria-label="Filter by importance"
+            value={importanceFilter}
+            onChange={(e) => setImportanceFilter(e.target.value as Importance | 'ALL')}
+            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs text-slate-700 dark:text-slate-200"
+          >
+            <option value="ALL">All Importance</option>
+            {IMPORTANCE_OPTIONS.map((opt) => (
+              <option key={opt} value={opt}>
+                {opt}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Filter by status"
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value as TaskStatus | 'ALL')}
+            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs text-slate-700 dark:text-slate-200"
+          >
+            <option value="ALL">All Status</option>
+            {STATUS_OPTIONS.map((opt) => (
+              <option key={opt} value={opt}>
+                {opt}
+              </option>
+            ))}
+          </select>
+
           <input
-            type="search"
-            aria-label="Search tasks"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search by task, assignee, description, or #number..."
-            className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-[#F8FAFC] dark:bg-slate-900 pl-9 pr-3 py-1.5 text-xs text-[#101828] dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#6366F1]"
+            type="date"
+            aria-label="Filter by due date"
+            value={dateFilter}
+            onChange={(e) => setDateFilter(e.target.value)}
+            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-xs text-slate-700 dark:text-slate-200 tabular-nums"
           />
-        </div>
 
-        <select
-          aria-label="Filter by project"
-          value={projectFilter}
-          onChange={(e) => setProjectFilter(e.target.value)}
-          className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs text-slate-700 dark:text-slate-200"
-        >
-          <option value="ALL">All Projects</option>
-          {projects.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name}
-            </option>
-          ))}
-        </select>
-
-        <select
-          aria-label="Filter by team member"
-          value={assigneeFilter}
-          onChange={(e) => setAssigneeFilter(e.target.value)}
-          className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs text-slate-700 dark:text-slate-200"
-        >
-          <option value="ALL">All Members</option>
-          {members.map((m) => (
-            <option key={m.uid} value={m.uid}>
-              {m.displayName}
-            </option>
-          ))}
-        </select>
-
-        <select
-          aria-label="Filter by importance"
-          value={importanceFilter}
-          onChange={(e) => setImportanceFilter(e.target.value as Importance | 'ALL')}
-          className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs text-slate-700 dark:text-slate-200"
-        >
-          <option value="ALL">All Priorities</option>
-          {IMPORTANCE_LEVELS.map((lvl) => (
-            <option key={lvl} value={lvl}>
-              {lvl}
-            </option>
-          ))}
-        </select>
-
-        <select
-          aria-label="Filter by status"
-          value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value as TaskStatus | 'ALL')}
-          className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs text-slate-700 dark:text-slate-200"
-        >
-          <option value="ALL">All Statuses</option>
-          {TASK_STATUSES.map((st) => (
-            <option key={st} value={st}>
-              {st}
-            </option>
-          ))}
-        </select>
-      </div>
-
-      {/* Bulk Action Bar */}
-      {selectedIds.length > 0 && (
-        <div className="rounded-xl border border-[#6366F1]/30 bg-[#EEF2FF] dark:bg-[#6366F1]/15 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
-          <span className="text-xs font-semibold text-[#4F46E5] dark:text-[#A5B4FC] tabular-nums">
-            {selectedIds.length} task{selectedIds.length === 1 ? '' : 's'} selected
-          </span>
-          <div className="flex flex-wrap items-center gap-2">
+          {hasFilters && (
             <button
               type="button"
-              onClick={async () => {
-                await bulkUpdateTasks(selectedIds, { status: 'Completed' });
-                setSelectedIds([]);
-              }}
-              className="rounded-md bg-[#10B981] px-2.5 py-1 text-xs font-semibold text-white hover:opacity-90 whitespace-nowrap"
+              onClick={clearFilters}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
             >
-              Mark Completed
-            </button>
-            <select
-              aria-label="Bulk set importance"
-              defaultValue=""
-              onChange={async (e) => {
-                if (!e.target.value) return;
-                await bulkUpdateTasks(selectedIds, { importance: e.target.value as Importance });
-                setSelectedIds([]);
-                e.target.value = '';
-              }}
-              className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-xs text-slate-700 dark:text-slate-200"
-            >
-              <option value="">Set Priority...</option>
-              {IMPORTANCE_LEVELS.map((lvl) => (
-                <option key={lvl} value={lvl}>
-                  {lvl}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              onClick={async () => {
-                await bulkUpdateTasks(selectedIds, { archived: true });
-                setSelectedIds([]);
-              }}
-              className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-xs font-semibold text-slate-700 dark:text-slate-200"
-            >
-              Archive
-            </button>
-            <button
-              type="button"
-              onClick={async () => {
-                await bulkDeleteTasks(selectedIds);
-                setSelectedIds([]);
-              }}
-              className="rounded-md bg-[#EF4444] px-2.5 py-1 text-xs font-semibold text-white hover:opacity-90"
-            >
-              Delete
-            </button>
-            <button
-              type="button"
-              onClick={() => setSelectedIds([])}
-              className="text-xs text-slate-500 hover:underline px-1.5"
-            >
+              <X className="w-3 h-3" />
               Clear
             </button>
-          </div>
-        </div>
-      )}
-
-      {/* Empty State */}
-      {filteredTasks.length === 0 ? (
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#101828] py-14 px-6 text-center">
-          <p className="text-sm font-semibold text-[#101828] dark:text-slate-100">No tasks match this view</p>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Adjust your filters or create a new task to get started.
-          </p>
-          <button
-            type="button"
-            onClick={onCreateTask}
-            className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-[#6366F1] px-4 py-2 text-xs font-semibold text-white hover:bg-[#4F46E5]"
-          >
-            <Plus className="w-4 h-4" />
-            Create First Task
-          </button>
-        </div>
-      ) : (
-        <>
-          {/* Desktop Spreadsheet Table View */}
-          {layout === 'table' && (
-            <div className="hidden md:block rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#101828] overflow-hidden">
-              <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-left table-fixed min-w-[1440px]">
-                  <thead>
-                    <tr className="border-b border-slate-200 dark:border-slate-800 bg-[#F8FAFC] dark:bg-slate-900/70 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                      <th style={{ width: colWidths.select }} className="px-3 py-2.5">
-                        <input
-                          type="checkbox"
-                          aria-label="Select all visible tasks"
-                          checked={allSelected}
-                          onChange={toggleSelectAll}
-                          className="rounded border-slate-300 text-[#6366F1] focus:ring-[#6366F1]"
-                        />
-                      </th>
-                      {(
-                        [
-                          { key: 'sr', label: 'Sr. No.', sortField: 'serialNumber' },
-                          { key: 'task', label: 'Task', sortField: 'title' },
-                          { key: 'importance', label: 'Importance', sortField: 'importance' },
-                          { key: 'createdBy', label: 'Created By', sortField: null },
-                          { key: 'createdOn', label: 'Created On', sortField: 'createdAt' },
-                          { key: 'assignedTo', label: 'Assigned To', sortField: 'assignedToName' },
-                          { key: 'dueDate', label: 'Due Date', sortField: 'dueDate' },
-                          { key: 'status', label: 'Status', sortField: 'status' },
-                          { key: 'comments', label: 'Comments', sortField: null },
-                          { key: 'reminder', label: 'Reminder', sortField: null },
-                          { key: 'actions', label: 'Actions', sortField: null },
-                        ] as const
-                      ).map((col) => (
-                        <th
-                          key={col.key}
-                          style={{ width: colWidths[col.key] }}
-                          className="relative px-3 py-2.5 select-none group"
-                        >
-                          {col.sortField ? (
-                            <button
-                              type="button"
-                              onClick={() => toggleSort(col.sortField)}
-                              className="inline-flex items-center gap-1 hover:text-[#101828] dark:hover:text-white transition-colors whitespace-nowrap"
-                            >
-                              {col.label}
-                              {renderSortIcon(col.sortField)}
-                            </button>
-                          ) : (
-                            <span className="whitespace-nowrap">{col.label}</span>
-                          )}
-                          <span
-                            role="separator"
-                            aria-orientation="vertical"
-                            aria-label={`Resize ${col.label} column`}
-                            onMouseDown={(e) => startResize(col.key, e)}
-                            className="absolute right-0 top-1.5 bottom-1.5 w-1.5 cursor-col-resize hover:bg-[#6366F1]/50 rounded"
-                          />
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-xs">
-                    {filteredTasks.map((task) => {
-                      const project = projectMap.get(task.projectId);
-                      const assignee = memberMap.get(task.assignedTo);
-                      const overdue = isTaskOverdue(task, now, settings.timezone);
-                      const isSelected = selectedIds.includes(task.id);
-                      const nextReminder = (task.reminders || []).find((r) => r.status !== 'dismissed');
-
-                      return (
-                        <tr
-                          key={task.id}
-                          className={`hover:bg-slate-50/90 dark:hover:bg-slate-800/40 transition-colors ${
-                            isSelected ? 'bg-[#EEF2FF]/60 dark:bg-[#6366F1]/10' : ''
-                          }`}
-                        >
-                          <td className="px-3 py-2.5 align-middle">
-                            <input
-                              type="checkbox"
-                              aria-label={`Select task ${task.title}`}
-                              checked={isSelected}
-                              onChange={() => toggleSelectOne(task.id)}
-                              className="rounded border-slate-300 text-[#6366F1] focus:ring-[#6366F1]"
-                            />
-                          </td>
-
-                          <td className="px-3 py-2.5 align-middle font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                            {task.serialNumber}
-                          </td>
-
-                          <td className="px-3 py-2.5 align-middle">
-                            {editingTitleId === task.id ? (
-                              <input
-                                type="text"
-                                autoFocus
-                                aria-label="Edit task title inline"
-                                value={editingTitleDraft}
-                                onChange={(e) => setEditingTitleDraft(e.target.value)}
-                                onBlur={() => void commitInlineTitle(task)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter') void commitInlineTitle(task);
-                                  if (e.key === 'Escape') setEditingTitleId(null);
-                                }}
-                                className="w-full rounded border border-[#6366F1] bg-white dark:bg-slate-900 px-2 py-1 text-xs text-[#101828] dark:text-white focus:outline-none"
-                              />
-                            ) : (
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-1.5">
-                                  <button
-                                    type="button"
-                                    onClick={() => onSelectTask(task)}
-                                    onDoubleClick={() => {
-                                      setEditingTitleId(task.id);
-                                      setEditingTitleDraft(task.title);
-                                    }}
-                                    className={`font-semibold text-left truncate hover:text-[#6366F1] transition-colors ${
-                                      task.status === 'Completed'
-                                        ? 'line-through text-slate-400'
-                                        : 'text-[#101828] dark:text-slate-100'
-                                    }`}
-                                    title="Click to inspect, double-click to edit inline"
-                                  >
-                                    {task.title}
-                                  </button>
-                                </div>
-                                <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                                  {project ? (
-                                    <span style={{ color: project.color }} className="font-medium">
-                                      {project.name}
-                                    </span>
-                                  ) : (
-                                    <span>General</span>
-                                  )}
-                                  {task.description && (
-                                    <>
-                                      <span className="mx-1" aria-hidden="true">·</span>
-                                      <span>{task.description}</span>
-                                    </>
-                                  )}
-                                </div>
-                              </div>
-                            )}
-                          </td>
-
-                          <td className="px-3 py-2.5 align-middle">
-                            <ImportanceSelect
-                              compact
-                              value={task.importance}
-                              ariaLabel={`Importance for ${task.title}`}
-                              onChange={(next) => void updateTask(task.id, { importance: next })}
-                            />
-                          </td>
-
-                          <td className="px-3 py-2.5 align-middle text-slate-600 dark:text-slate-300 truncate">
-                            {task.createdByName}
-                          </td>
-
-                          <td className="px-3 py-2.5 align-middle text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                            {formatDateByPreference(task.createdAt, settings.dateFormat, settings.timezone, true)}
-                          </td>
-
-                          <td className="px-3 py-2.5 align-middle">
-                            <div className="flex items-center gap-1.5 min-w-0">
-                              <Avatar name={task.assignedToName || 'U'} src={assignee?.photoURL} size="xs" />
-                              <select
-                                aria-label={`Assignee for ${task.title}`}
-                                value={task.assignedTo}
-                                onChange={(e) => void updateTask(task.id, { assignedTo: e.target.value })}
-                                className="min-w-0 flex-1 bg-transparent text-xs font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-[#6366F1] rounded py-0.5 truncate cursor-pointer"
-                              >
-                                <option value="" className="bg-white dark:bg-[#101828]">Unassigned</option>
-                                {members.map((m) => (
-                                  <option key={m.uid} value={m.uid} className="bg-white dark:bg-[#101828]">
-                                    {m.displayName}
-                                  </option>
-                                ))}
-                              </select>
-                            </div>
-                          </td>
-
-                          <td className="px-2.5 py-2.5 align-middle">
-                            {editingDueDateId === task.id ? (
-                              <input
-                                type="date"
-                                autoFocus
-                                aria-label={`Due date for ${task.title}`}
-                                value={task.dueDate}
-                                onChange={(e) => {
-                                  void updateTask(task.id, { dueDate: e.target.value });
-                                  setEditingDueDateId(null);
-                                }}
-                                onBlur={() => setEditingDueDateId(null)}
-                                className="w-full rounded border border-[#6366F1] bg-white dark:bg-slate-900 px-1.5 py-0.5 text-xs tabular-nums text-[#101828] dark:text-slate-100 focus:outline-none"
-                              />
-                            ) : (
-                              <button
-                                type="button"
-                                aria-label={`Edit due date for ${task.title}`}
-                                onClick={() => setEditingDueDateId(task.id)}
-                                className={`w-full text-left rounded border border-transparent hover:border-slate-200 dark:hover:border-slate-700 px-1.5 py-1 text-xs tabular-nums whitespace-nowrap transition-colors ${
-                                  overdue ? 'text-[#EF4444] font-semibold' : 'text-slate-700 dark:text-slate-200'
-                                }`}
-                              >
-                                {task.dueDate
-                                  ? formatDateByPreference(task.dueDate, settings.dateFormat, settings.timezone)
-                                  : 'Set date'}
-                              </button>
-                            )}
-                          </td>
-
-                          <td className="px-3 py-2.5 align-middle">
-                            <StatusSelect
-                              compact
-                              value={task.status}
-                              ariaLabel={`Status for ${task.title}`}
-                              onChange={(next) => void updateTask(task.id, { status: next })}
-                            />
-                          </td>
-
-                          <td className="px-3 py-2.5 align-middle">
-                            <button
-                              type="button"
-                              onClick={() => onSelectTask(task)}
-                              className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300 hover:text-[#6366F1] tabular-nums"
-                            >
-                              <MessageSquare className="w-3.5 h-3.5" />
-                              <span>{task.commentCount || 0}</span>
-                            </button>
-                          </td>
-
-                          <td className="px-3 py-2.5 align-middle">
-                            <button
-                              type="button"
-                              onClick={() => onSelectTask(task)}
-                              className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300 hover:text-[#6366F1] truncate max-w-full tabular-nums"
-                            >
-                              <Bell className={`w-3.5 h-3.5 shrink-0 ${nextReminder ? 'text-[#6366F1]' : 'text-slate-400'}`} />
-                              <span className="truncate">
-                                {nextReminder
-                                  ? formatDateByPreference(nextReminder.triggerAt, settings.dateFormat, settings.timezone)
-                                  : 'Set'}
-                              </span>
-                            </button>
-                          </td>
-
-                          <td className="px-3 py-2.5 align-middle">
-                            <div className="flex items-center gap-0.5">
-                              <button
-                                type="button"
-                                aria-label={`Edit "${task.title}"`}
-                                onClick={() => onEditTask(task)}
-                                className="p-1.5 rounded text-slate-400 hover:text-[#101828] dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
-                              >
-                                <Edit3 className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                aria-label={`Duplicate "${task.title}"`}
-                                onClick={() => void duplicateTask(task.id)}
-                                className="p-1.5 rounded text-slate-400 hover:text-[#101828] dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
-                              >
-                                <Copy className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                aria-label={task.archived ? `Restore "${task.title}"` : `Archive "${task.title}"`}
-                                onClick={() => void archiveTask(task.id, !task.archived)}
-                                className="p-1.5 rounded text-slate-400 hover:text-[#101828] dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
-                              >
-                                {task.archived ? <RotateCcw className="w-3.5 h-3.5" /> : <Archive className="w-3.5 h-3.5" />}
-                              </button>
-                              <button
-                                type="button"
-                                aria-label={`Delete "${task.title}"`}
-                                onClick={() => void deleteTask(task.id)}
-                                className="p-1.5 rounded text-slate-400 hover:text-[#EF4444] hover:bg-[#FEF2F2] dark:hover:bg-[#EF4444]/10"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </div>
           )}
+        </div>
+      </div>
 
-          {/* Desktop List View + Mobile Responsive Task Cards */}
-          <div className={layout === 'list' ? 'space-y-2.5' : 'md:hidden space-y-3'}>
-            {filteredTasks.map((task) => {
-              const project = projectMap.get(task.projectId);
-              const assignee = memberMap.get(task.assignedTo);
-              const overdue = isTaskOverdue(task, now, settings.timezone);
-              const isDone = task.status === 'Completed';
+      {/* Desktop Excel-Style Full-Width 11-Column Table */}
+      <div className="hidden md:block rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#101828] overflow-x-auto">
+        <table className="w-full border-collapse text-left">
+          <thead>
+            <tr className="bg-slate-50 dark:bg-slate-900/80 border-b border-slate-200 dark:border-slate-800 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              <th className="px-2.5 py-2.5 w-14 whitespace-nowrap">Sr. No.</th>
+              <th className="px-2.5 py-2.5 min-w-[220px]">Task</th>
+              <th className="px-2.5 py-2.5 w-28 whitespace-nowrap">Importance</th>
+              <th className="px-2.5 py-2.5 w-28 whitespace-nowrap">Created By</th>
+              <th className="px-2.5 py-2.5 w-32 whitespace-nowrap">Created On</th>
+              <th className="px-2.5 py-2.5 w-36 whitespace-nowrap">Assigned To</th>
+              <th className="px-2.5 py-2.5 w-28 whitespace-nowrap">Due Date</th>
+              <th className="px-2.5 py-2.5 w-32 whitespace-nowrap">Status</th>
+              <th className="px-2.5 py-2.5 w-20 whitespace-nowrap text-center">Comments</th>
+              <th className="px-2.5 py-2.5 w-32 whitespace-nowrap">Reminder</th>
+              <th className="px-2.5 py-2.5 w-20 whitespace-nowrap text-right">Actions</th>
+            </tr>
+          </thead>
 
-              return (
-                <article
-                  key={task.id}
-                  className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#101828] p-4 space-y-3"
-                >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex items-start gap-2.5 min-w-0">
-                      <button
-                        type="button"
-                        aria-label={`Toggle completion for "${task.title}"`}
-                        onClick={() => void updateTask(task.id, { status: isDone ? 'Pending' : 'Completed' })}
-                        className={`mt-0.5 shrink-0 ${isDone ? 'text-[#10B981]' : 'text-slate-300 hover:text-[#6366F1]'}`}
-                      >
-                        <CheckCircle2 className="w-5 h-5" />
-                      </button>
-                      <div className="min-w-0">
+          <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-xs">
+            {filteredTasks.length === 0 ? (
+              <tr>
+                <td colSpan={11} className="px-4 py-10 text-center text-xs text-slate-500 dark:text-slate-400">
+                  {hasFilters ? 'No tasks match your filters.' : 'No tasks yet. Click Add Task to create one.'}
+                </td>
+              </tr>
+            ) : (
+              filteredTasks.map((task) => {
+                const editable = canEditTask(task);
+                const deletable = canDeleteTask(task);
+                const overdue = isTaskOverdue(task, todayYmd);
+                const count = commentCounts.get(task.id) || 0;
+                const isHighlighted = highlightedTaskId === task.id;
+
+                return (
+                  <tr
+                    key={task.id}
+                    data-task-id={task.id}
+                    className={`transition-colors ${
+                      isHighlighted
+                        ? 'bg-indigo-50/80 dark:bg-indigo-950/40'
+                        : overdue
+                        ? 'bg-red-50/25 dark:bg-red-950/10 hover:bg-red-50/50 dark:hover:bg-red-950/20'
+                        : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40'
+                    }`}
+                  >
+                    {/* 1. Sr. No. */}
+                    <td className="px-2.5 py-2 font-mono text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                      {task.serialNumber}
+                    </td>
+
+                    {/* 2. Task (inline editable) */}
+                    <td className="px-2.5 py-2">
+                      {editingTitleId === task.id ? (
+                        <input
+                          type="text"
+                          autoFocus
+                          maxLength={200}
+                          aria-label="Edit task name"
+                          value={editingTitleDraft}
+                          onChange={(e) => setEditingTitleDraft(e.target.value)}
+                          onBlur={() => void commitTitle(task)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') void commitTitle(task);
+                            if (e.key === 'Escape') setEditingTitleId(null);
+                          }}
+                          className="w-full rounded border border-[#4F46E5] bg-white dark:bg-slate-900 px-2 py-1 text-xs text-[#101828] dark:text-white focus:outline-none"
+                        />
+                      ) : (
                         <button
                           type="button"
-                          onClick={() => onSelectTask(task)}
-                          className={`text-left text-sm font-semibold leading-snug hover:text-[#6366F1] ${
-                            isDone ? 'line-through text-slate-400' : 'text-[#101828] dark:text-slate-100'
+                          disabled={!editable}
+                          onClick={() => {
+                            if (!editable) return;
+                            setEditingTitleId(task.id);
+                            setEditingTitleDraft(task.title);
+                          }}
+                          title={editable ? 'Click to edit task name' : task.title}
+                          className={`w-full text-left font-medium truncate block rounded px-1 py-0.5 -mx-1 ${
+                            editable ? 'hover:bg-slate-100 dark:hover:bg-slate-800 cursor-text' : 'cursor-default'
+                          } ${
+                            task.status === 'Completed'
+                              ? 'line-through text-slate-400'
+                              : overdue
+                              ? 'text-red-700 dark:text-red-300'
+                              : 'text-[#101828] dark:text-slate-100'
                           }`}
                         >
-                          <span className="font-mono text-xs text-slate-400 mr-1.5 tabular-nums">#{task.serialNumber}</span>
                           {task.title}
                         </button>
-                        <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                          <span>{project?.name || 'General'}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className={overdue ? 'text-[#EF4444] font-semibold' : ''}>
-                            {task.dueDate
-                              ? formatDateByPreference(task.dueDate, settings.dateFormat, settings.timezone)
-                              : 'No due date'}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <ImportanceLabel value={task.importance} />
+                      )}
+                      {task.status === 'Completed' && task.completedAt && (
+                        <div className="text-[10px] text-emerald-600 dark:text-emerald-400 tabular-nums mt-0.5">
+                          Completed {formatDateTimeShort(task.completedAt)}
                         </div>
-                      </div>
-                    </div>
+                      )}
+                    </td>
 
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        aria-label={`Edit "${task.title}"`}
-                        onClick={() => onEditTask(task)}
-                        className="p-2 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                    {/* 3. Importance */}
+                    <td className="px-2.5 py-2">
+                      <select
+                        aria-label={`Importance for ${task.title}`}
+                        disabled={!editable}
+                        value={task.importance}
+                        onChange={(e) => void updateTask(task.id, { importance: e.target.value as Importance })}
+                        className={`w-full rounded-md border px-2 py-1 text-xs font-semibold cursor-pointer focus:outline-none focus:ring-1 focus:ring-[#4F46E5] disabled:opacity-60 disabled:cursor-not-allowed ${IMPORTANCE_CLASS[task.importance]}`}
                       >
-                        <Edit3 className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        aria-label={`Delete "${task.title}"`}
-                        onClick={() => void deleteTask(task.id)}
-                        className="p-2 rounded-lg text-slate-400 hover:text-[#EF4444]"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
+                        {IMPORTANCE_OPTIONS.map((opt) => (
+                          <option key={opt} value={opt} className="bg-white dark:bg-[#101828] text-[#101828] dark:text-slate-100">
+                            {opt}
+                          </option>
+                        ))}
+                      </select>
+                    </td>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-                    <div className="flex items-center gap-2">
-                      <Avatar name={task.assignedToName || 'U'} src={assignee?.photoURL} size="xs" />
-                      <span className="text-xs text-slate-600 dark:text-slate-300">{task.assignedToName}</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <StatusSelect
-                        compact
+                    {/* 4. Created By */}
+                    <td className="px-2.5 py-2 text-slate-600 dark:text-slate-300 truncate max-w-[120px]">
+                      {task.createdByName}
+                    </td>
+
+                    {/* 5. Created On */}
+                    <td className="px-2.5 py-2 text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                      {formatDateTimeShort(task.createdOn)}
+                    </td>
+
+                    {/* 6. Assigned To */}
+                    <td className="px-2.5 py-2">
+                      <select
+                        aria-label={`Assigned to for ${task.title}`}
+                        disabled={!editable}
+                        value={task.assignedTo}
+                        onChange={(e) => void updateTask(task.id, { assignedTo: e.target.value })}
+                        className="w-full rounded border border-transparent hover:border-slate-200 dark:hover:border-slate-700 bg-transparent px-1.5 py-1 text-xs text-slate-700 dark:text-slate-200 focus:outline-none focus:border-[#4F46E5] cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                      >
+                        <option value="" className="bg-white dark:bg-[#101828]">
+                          Unassigned
+                        </option>
+                        {activeEmployees.map((emp) => (
+                          <option key={emp.id} value={emp.id} className="bg-white dark:bg-[#101828]">
+                            {emp.name}
+                          </option>
+                        ))}
+                      </select>
+                    </td>
+
+                    {/* 7. Due Date (inline editable) */}
+                    <td className="px-2.5 py-2">
+                      {editingDateId === task.id && editable ? (
+                        <input
+                          type="date"
+                          autoFocus
+                          aria-label={`Due date for ${task.title}`}
+                          value={task.dueDate}
+                          onChange={(e) => {
+                            void updateTask(task.id, { dueDate: e.target.value });
+                            setEditingDateId(null);
+                          }}
+                          onBlur={() => setEditingDateId(null)}
+                          className="w-full rounded border border-[#4F46E5] bg-white dark:bg-slate-900 px-1.5 py-0.5 text-xs tabular-nums text-[#101828] dark:text-slate-100 focus:outline-none"
+                        />
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={!editable}
+                          aria-label={`Edit due date for ${task.title}`}
+                          onClick={() => editable && setEditingDateId(task.id)}
+                          className={`w-full text-left rounded border border-transparent hover:border-slate-200 dark:hover:border-slate-700 px-1.5 py-1 text-xs tabular-nums whitespace-nowrap disabled:cursor-default ${
+                            overdue
+                              ? 'font-semibold text-red-600 dark:text-red-400'
+                              : 'text-slate-700 dark:text-slate-200'
+                          }`}
+                        >
+                          {task.dueDate ? formatDateShort(task.dueDate) : 'Set date'}
+                        </button>
+                      )}
+                    </td>
+
+                    {/* 8. Status */}
+                    <td className="px-2.5 py-2">
+                      <select
+                        aria-label={`Status for ${task.title}`}
+                        disabled={!editable}
                         value={task.status}
-                        ariaLabel={`Card status for ${task.title}`}
-                        onChange={(next) => void updateTask(task.id, { status: next })}
-                      />
-                    </div>
-                  </div>
-                </article>
-              );
-            })}
+                        onChange={(e) => void updateTask(task.id, { status: e.target.value as TaskStatus })}
+                        className={`w-full rounded-md border px-2 py-1 text-xs font-semibold cursor-pointer focus:outline-none focus:ring-1 focus:ring-[#4F46E5] disabled:opacity-60 disabled:cursor-not-allowed ${STATUS_CLASS[task.status]}`}
+                      >
+                        {STATUS_OPTIONS.map((opt) => (
+                          <option key={opt} value={opt} className="bg-white dark:bg-[#101828] text-[#101828] dark:text-slate-100">
+                            {opt}
+                          </option>
+                        ))}
+                      </select>
+                    </td>
+
+                    {/* 9. Comments */}
+                    <td className="px-2.5 py-2 text-center">
+                      <button
+                        type="button"
+                        aria-label={`Comments for ${task.title}`}
+                        onClick={() => onOpenComments(task)}
+                        className="inline-flex items-center justify-center gap-1 rounded px-2 py-1 text-slate-600 dark:text-slate-300 hover:text-[#4F46E5] hover:bg-slate-100 dark:hover:bg-slate-800 tabular-nums"
+                      >
+                        <MessageSquare className="w-3.5 h-3.5" />
+                        <span>{count}</span>
+                      </button>
+                    </td>
+
+                    {/* 10. Reminder */}
+                    <td className="px-2.5 py-2">
+                      <button
+                        type="button"
+                        disabled={!editable}
+                        aria-label={`Reminder for ${task.title}`}
+                        onClick={() => onOpenReminder(task)}
+                        className={`inline-flex items-center gap-1.5 rounded px-1.5 py-1 text-xs tabular-nums whitespace-nowrap hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 ${
+                          task.reminderAt
+                            ? 'text-[#4F46E5] dark:text-[#818CF8] font-medium'
+                            : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                        }`}
+                      >
+                        <Bell className="w-3.5 h-3.5 shrink-0" />
+                        <span>{task.reminderAt ? formatDateTimeShort(task.reminderAt) : 'Set'}</span>
+                      </button>
+                    </td>
+
+                    {/* 11. Actions */}
+                    <td className="px-2.5 py-2 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1">
+                        {editable && task.status !== 'Completed' && (
+                          <button
+                            type="button"
+                            aria-label={`Complete ${task.title}`}
+                            title="Mark Completed"
+                            onClick={() => void updateTask(task.id, { status: 'Completed' })}
+                            className="p-1 rounded text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/40"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        {deletable && (
+                          <button
+                            type="button"
+                            aria-label={`Delete ${task.title}`}
+                            title="Delete task"
+                            onClick={() => void deleteTask(task.id)}
+                            className="p-1 rounded text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Mobile Compact Cards */}
+      <div className="md:hidden space-y-2.5">
+        {filteredTasks.length === 0 ? (
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#101828] px-4 py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+            {hasFilters ? 'No tasks match your filters.' : 'No tasks yet. Tap + to add a task.'}
           </div>
-        </>
-      )}
+        ) : (
+          filteredTasks.map((task) => {
+            const editable = canEditTask(task);
+            const deletable = canDeleteTask(task);
+            const overdue = isTaskOverdue(task, todayYmd);
+            const count = commentCounts.get(task.id) || 0;
+
+            return (
+              <div
+                key={task.id}
+                className={`rounded-lg border p-3 bg-white dark:bg-[#101828] space-y-2.5 ${
+                  highlightedTaskId === task.id
+                    ? 'border-[#4F46E5] ring-1 ring-[#4F46E5]'
+                    : overdue
+                    ? 'border-red-300 dark:border-red-900'
+                    : 'border-slate-200 dark:border-slate-800'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 text-[11px] text-slate-400 font-mono tabular-nums">
+                      <span>#{task.serialNumber}</span>
+                      <span>·</span>
+                      <span>By {task.createdByName}</span>
+                    </div>
+                    <p
+                      className={`text-sm font-semibold mt-0.5 ${
+                        task.status === 'Completed'
+                          ? 'line-through text-slate-400'
+                          : overdue
+                          ? 'text-red-700 dark:text-red-300'
+                          : 'text-[#101828] dark:text-slate-50'
+                      }`}
+                    >
+                      {task.title}
+                    </p>
+                    {task.status === 'Completed' && task.completedAt && (
+                      <div className="text-[11px] text-emerald-600 dark:text-emerald-400 tabular-nums mt-0.5">
+                        Completed {formatDateTimeShort(task.completedAt)}
+                      </div>
+                    )}
+                  </div>
+
+                  {deletable && (
+                    <button
+                      type="button"
+                      aria-label={`Delete ${task.title}`}
+                      onClick={() => void deleteTask(task.id)}
+                      className="p-1 text-slate-400 hover:text-red-600"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <select
+                    aria-label={`Importance for ${task.title}`}
+                    disabled={!editable}
+                    value={task.importance}
+                    onChange={(e) => void updateTask(task.id, { importance: e.target.value as Importance })}
+                    className={`rounded-md border px-2 py-1 text-xs font-semibold ${IMPORTANCE_CLASS[task.importance]}`}
+                  >
+                    {IMPORTANCE_OPTIONS.map((opt) => (
+                      <option key={opt} value={opt} className="bg-white dark:bg-[#101828] text-[#101828] dark:text-slate-100">
+                        {opt}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    aria-label={`Status for ${task.title}`}
+                    disabled={!editable}
+                    value={task.status}
+                    onChange={(e) => void updateTask(task.id, { status: e.target.value as TaskStatus })}
+                    className={`rounded-md border px-2 py-1 text-xs font-semibold ${STATUS_CLASS[task.status]}`}
+                  >
+                    {STATUS_OPTIONS.map((opt) => (
+                      <option key={opt} value={opt} className="bg-white dark:bg-[#101828] text-[#101828] dark:text-slate-100">
+                        {opt}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="truncate">{task.assignedToName || 'Unassigned'}</span>
+                    {task.dueDate && (
+                      <span className={`tabular-nums ${overdue ? 'font-semibold text-red-600 dark:text-red-400' : ''}`}>
+                        · Due {formatDateShort(task.dueDate)}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onOpenComments(task)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 tabular-nums"
+                    >
+                      <MessageSquare className="w-3.5 h-3.5" />
+                      {count}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!editable}
+                      onClick={() => onOpenReminder(task)}
+                      className={`inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 ${
+                        task.reminderAt ? 'text-[#4F46E5] dark:text-[#818CF8]' : 'text-slate-500'
+                      }`}
+                    >
+                      <Bell className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
     </div>
   );
 };

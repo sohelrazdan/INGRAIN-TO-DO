@@ -1,419 +1,618 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Bell,
-  Building2,
-  Clock,
+  Check,
   Download,
+  Edit2,
   KeyRound,
-  Lock,
-  Monitor,
+  LogOut,
   Moon,
+  Plus,
   Smartphone,
   Sun,
-  User,
+  Users,
+  X,
 } from 'lucide-react';
-import { useWorkspace } from '../context/WorkspaceContext';
-import type { DateFormatPreference, ThemePreference } from '../types';
-import { generateTasksCsv } from '../utils/taskLogic';
-import { Avatar } from './Avatar';
-import { PWAInstallButton } from './PWAInstallButton';
-
-const COMMON_TIMEZONES = [
-  'Asia/Kolkata',
-  'Asia/Dubai',
-  'Asia/Singapore',
-  'Asia/Tokyo',
-  'Europe/London',
-  'Europe/Berlin',
-  'America/New_York',
-  'America/Chicago',
-  'America/Los_Angeles',
-  'Australia/Sydney',
-  'UTC',
-];
+import { useApp } from '../context/AppContext';
+import { usePWAInstall } from '../hooks/usePWAInstall';
+import {
+  disablePushNotifications,
+  enablePushNotifications,
+  getPushStatus,
+  sendTestPush,
+  type PushStatus,
+} from '../services/pushService';
+import type { Employee, EmployeeRole } from '../types';
 
 export const SettingsView: React.FC = () => {
   const {
     user,
-    activeWorkspace,
-    settings,
-    tasks,
-    projects,
-    updateUserProfile,
-    updateWorkspace,
-    updateSettings,
+    employees,
+    theme,
+    setTheme,
     changePin,
+    createEmployee,
+    updateEmployee,
     logout,
-    pushToast,
-  } = useWorkspace();
+    showToast,
+  } = useApp();
 
-  const [displayName, setDisplayName] = useState(user?.displayName || '');
-  const [roleTitle, setRoleTitle] = useState(user?.roleTitle || '');
-  const [photoURL, setPhotoURL] = useState(user?.photoURL || '');
-  const [wsName, setWsName] = useState(activeWorkspace?.name || '');
-  const [wsDesc, setWsDesc] = useState(activeWorkspace?.description || '');
+  const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
+
+  // Employee Management (Admin Only) — Name, Unique 6-digit PIN, Role, Status
+  const [empName, setEmpName] = useState('');
+  const [empPin, setEmpPin] = useState('');
+  const [empRole, setEmpRole] = useState<EmployeeRole>('Employee');
+  const [empActive, setEmpActive] = useState(true);
+  const [empError, setEmpError] = useState('');
+  const [addingEmp, setAddingEmp] = useState(false);
+
+  const [editingEmp, setEditingEmp] = useState<Employee | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editRole, setEditRole] = useState<EmployeeRole>('Employee');
+  const [editActive, setEditActive] = useState(true);
+  const [editPin, setEditPin] = useState('');
+  const [editError, setEditError] = useState('');
+
+  // Change PIN
   const [currentPin, setCurrentPin] = useState('');
   const [newPin, setNewPin] = useState('');
-  const [pinStatus, setPinStatus] = useState('');
+  const [confirmNewPin, setConfirmNewPin] = useState('');
+  const [pinMessage, setPinMessage] = useState('');
+  const [pinError, setPinError] = useState('');
 
-  const handleSaveProfile = async (e: React.FormEvent) => {
+  // Push Notifications
+  const [pushStatus, setPushStatus] = useState<PushStatus>({
+    supported: false,
+    permission: 'default',
+    subscribed: false,
+  });
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushMessage, setPushMessage] = useState('');
+
+  useEffect(() => {
+    void getPushStatus().then(setPushStatus);
+  }, []);
+
+  const handleAddEmployee = async (e: React.FormEvent) => {
     e.preventDefault();
-    await updateUserProfile({ displayName, roleTitle, photoURL });
+    setEmpError('');
+    if (!/^\d{6}$/.test(empPin)) {
+      setEmpError('Employee PIN must be exactly 6 numerical digits.');
+      return;
+    }
+    setAddingEmp(true);
+    const res = await createEmployee({
+      name: empName.trim(),
+      pin: empPin,
+      role: empRole,
+      active: empActive,
+    });
+    setAddingEmp(false);
+    if (res.ok) {
+      setEmpName('');
+      setEmpPin('');
+      setEmpRole('Employee');
+      setEmpActive(true);
+    } else {
+      setEmpError(res.error || 'Could not add employee.');
+    }
   };
 
-  const handleSaveWorkspace = async (e: React.FormEvent) => {
-    e.preventDefault();
-    await updateWorkspace({ name: wsName, description: wsDesc });
+  const startEditEmployee = (emp: Employee) => {
+    setEditingEmp(emp);
+    setEditName(emp.name);
+    setEditRole(emp.role);
+    setEditActive(emp.active);
+    setEditPin('');
+    setEditError('');
   };
 
-  const handlePinChange = async (e: React.FormEvent) => {
+  const handleSaveEditEmployee = async (e: React.FormEvent) => {
     e.preventDefault();
-    setPinStatus('');
-    if (!/^\d{4}$/.test(currentPin) || !/^\d{4}$/.test(newPin)) {
-      setPinStatus('Both current and new PINs must be exactly 4 digits.');
+    if (!editingEmp) return;
+    setEditError('');
+    if (editPin && !/^\d{6}$/.test(editPin)) {
+      setEditError('Reset PIN must be exactly 6 numerical digits.');
+      return;
+    }
+    const res = await updateEmployee(editingEmp.id, {
+      name: editName.trim(),
+      role: editRole,
+      active: editActive,
+      ...(editPin ? { pin: editPin } : {}),
+    });
+    if (res.ok) {
+      setEditingEmp(null);
+    } else {
+      setEditError(res.error || 'Could not update employee.');
+    }
+  };
+
+  const handleChangePin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPinError('');
+    setPinMessage('');
+    if (!/^\d{6}$/.test(currentPin) || !/^\d{6}$/.test(newPin)) {
+      setPinError('Both current PIN and new PIN must be 6 numerical digits.');
+      return;
+    }
+    if (newPin !== confirmNewPin) {
+      setPinError('New PIN and confirmation do not match.');
       return;
     }
     const res = await changePin(currentPin, newPin);
     if (res.ok) {
       setCurrentPin('');
       setNewPin('');
-      setPinStatus('4-digit PIN updated successfully.');
+      setConfirmNewPin('');
+      setPinMessage('PIN updated successfully.');
     } else {
-      setPinStatus(res.error || 'Could not update PIN.');
+      setPinError(res.error || 'Unable to change PIN.');
     }
   };
 
-  const handleExportJson = () => {
-    const payload = JSON.stringify({ workspace: activeWorkspace, projects, tasks, exportedAt: new Date().toISOString() }, null, 2);
-    const blob = new Blob([payload], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `itask-backup-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    pushToast('Workspace JSON backup downloaded', 'success');
+  const handleTogglePush = async () => {
+    setPushBusy(true);
+    setPushMessage('');
+    if (pushStatus.subscribed) {
+      await disablePushNotifications();
+      setPushMessage('Push notifications disabled on this device.');
+    } else {
+      const res = await enablePushNotifications();
+      if (res.ok) {
+        setPushMessage('Push notifications enabled for this device.');
+        showToast('Notifications enabled', 'success');
+      } else {
+        setPushMessage(res.error || 'Could not enable notifications.');
+      }
+    }
+    setPushStatus(await getPushStatus());
+    setPushBusy(false);
   };
 
-  const handleExportCsv = () => {
-    const csv = generateTasksCsv(tasks, projects, settings.dateFormat, settings.timezone);
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `itask-tasks-${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-    pushToast('Excel CSV exported', 'success');
+  const handleTestPush = async () => {
+    setPushBusy(true);
+    const res = await sendTestPush();
+    setPushBusy(false);
+    if (res.sent > 0) {
+      setPushMessage('Test push notification sent.');
+    } else {
+      setPushMessage(res.error || 'Enable notifications on this device first.');
+    }
   };
+
+  const isAdmin = user?.role === 'Admin';
 
   return (
-    <div className="space-y-6 max-w-4xl">
+    <div className="max-w-3xl space-y-5">
       <div>
-        <h1 className="text-xl font-bold tracking-tight text-[#101828] dark:text-slate-50">Settings</h1>
-        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-          Manage your profile, workspace, theme, reminders, localization, and installed application
+        <h1 className="text-lg font-bold tracking-tight text-[#101828] dark:text-slate-50">Settings</h1>
+        <p className="text-xs text-slate-500 dark:text-slate-400">
+          Signed in as <span className="font-semibold text-[#101828] dark:text-slate-200">{user?.name}</span> ({user?.role})
         </p>
       </div>
 
-      {/* Profile Settings */}
-      <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#101828] p-5">
-        <div className="flex items-center gap-2 mb-4">
-          <User className="w-4 h-4 text-[#6366F1]" />
-          <h2 className="text-sm font-semibold text-[#101828] dark:text-slate-100">Profile Settings</h2>
-        </div>
-        <form onSubmit={handleSaveProfile} className="space-y-4">
-          <div className="flex items-center gap-4">
-            <Avatar name={displayName || user?.displayName || 'U'} src={photoURL} size="lg" />
-            <div className="text-xs text-slate-500 dark:text-slate-400">
-              <div className="font-semibold text-[#101828] dark:text-slate-100 text-sm">{user?.displayName}</div>
-              <div>PIN-Protected Workspace</div>
-            </div>
+      {/* 1. Employee Management (Admin Only) */}
+      {isAdmin && (
+        <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#101828] p-4 space-y-4">
+          <div className="flex items-center gap-2">
+            <Users className="w-4 h-4 text-[#4F46E5]" />
+            <h2 className="text-sm font-bold text-[#101828] dark:text-slate-50">Employee Management</h2>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label htmlFor="set-name" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-                Full Name
+          <form onSubmit={handleAddEmployee} className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+            <div className="sm:col-span-4">
+              <label htmlFor="emp-name" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                Employee Name
               </label>
               <input
-                id="set-name"
+                id="emp-name"
                 type="text"
-                value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm text-[#101828] dark:text-slate-100"
+                required
+                maxLength={100}
+                value={empName}
+                onChange={(e) => setEmpName(e.target.value)}
+                placeholder="Full name"
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs text-[#101828] dark:text-slate-100"
               />
             </div>
-            <div>
-              <label htmlFor="set-role" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-                Job Title / Role
+
+            <div className="sm:col-span-2">
+              <label htmlFor="emp-pin" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                Unique 6-Digit PIN
               </label>
               <input
-                id="set-role"
-                type="text"
-                value={roleTitle}
-                onChange={(e) => setRoleTitle(e.target.value)}
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm text-[#101828] dark:text-slate-100"
+                id="emp-pin"
+                type="password"
+                inputMode="numeric"
+                pattern="\d{6}"
+                maxLength={6}
+                required
+                autoComplete="new-password"
+                value={empPin}
+                onChange={(e) => setEmpPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="6 digits"
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-mono tracking-widest text-[#101828] dark:text-slate-100"
               />
             </div>
-          </div>
 
-          <div>
-            <label htmlFor="set-photo" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-              Profile Picture URL
-            </label>
-            <input
-              id="set-photo"
-              type="text"
-              value={photoURL}
-              onChange={(e) => setPhotoURL(e.target.value)}
-              placeholder="https://..."
-              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm text-[#101828] dark:text-slate-100"
-            />
-          </div>
-
-          <button
-            type="submit"
-            className="rounded-lg bg-[#6366F1] px-4 py-2 text-xs font-semibold text-white hover:bg-[#4F46E5]"
-          >
-            Save Profile
-          </button>
-        </form>
-      </section>
-
-      {/* Appearance & Theme Selection */}
-      <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#101828] p-5">
-        <h2 className="text-sm font-semibold text-[#101828] dark:text-slate-100 mb-3">Theme Selection</h2>
-        <div className="grid grid-cols-3 gap-3">
-          {(
-            [
-              { id: 'light', label: 'Light Mode', icon: Sun },
-              { id: 'dark', label: 'Dark Mode', icon: Moon },
-              { id: 'system', label: 'System Theme', icon: Monitor },
-            ] as Array<{ id: ThemePreference; label: string; icon: React.ComponentType<{ className?: string }> }>
-          ).map((opt) => {
-            const Icon = opt.icon;
-            const active = settings.theme === opt.id;
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                aria-pressed={active}
-                onClick={() => void updateSettings({ theme: opt.id })}
-                className={`flex flex-col sm:flex-row items-center justify-center gap-2 rounded-lg border p-3 text-xs font-semibold transition-colors ${
-                  active
-                    ? 'border-[#6366F1] bg-[#EEF2FF] text-[#4F46E5] dark:bg-[#6366F1]/20 dark:text-[#A5B4FC]'
-                    : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
-                }`}
+            <div className="sm:col-span-2">
+              <label htmlFor="emp-role" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                Role
+              </label>
+              <select
+                id="emp-role"
+                value={empRole}
+                onChange={(e) => setEmpRole(e.target.value as EmployeeRole)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs text-[#101828] dark:text-slate-100"
               >
-                <Icon className="w-4 h-4" />
-                <span>{opt.label}</span>
+                <option value="Employee">Employee</option>
+                <option value="Admin">Admin</option>
+              </select>
+            </div>
+
+            <div className="sm:col-span-2">
+              <label htmlFor="emp-status" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                Status
+              </label>
+              <select
+                id="emp-status"
+                value={empActive ? 'Active' : 'Inactive'}
+                onChange={(e) => setEmpActive(e.target.value === 'Active')}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs text-[#101828] dark:text-slate-100"
+              >
+                <option value="Active">Active</option>
+                <option value="Inactive">Inactive</option>
+              </select>
+            </div>
+
+            <div className="sm:col-span-2">
+              <button
+                type="submit"
+                disabled={addingEmp}
+                className="w-full inline-flex items-center justify-center gap-1 rounded-lg bg-[#4F46E5] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#4338CA] disabled:opacity-60 whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Add
               </button>
-            );
-          })}
-        </div>
-      </section>
+            </div>
+          </form>
 
-      {/* Date, Time Zone & Default Reminder Settings */}
-      <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#101828] p-5 space-y-4">
+          {empError && <p className="text-xs text-red-600 dark:text-red-400">{empError}</p>}
+
+          <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="bg-slate-50 dark:bg-slate-900/80 border-b border-slate-200 dark:border-slate-800 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                  <th className="px-3 py-2">Employee Name</th>
+                  <th className="px-3 py-2">Role</th>
+                  <th className="px-3 py-2">Status</th>
+                  <th className="px-3 py-2 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                {employees.map((emp) => (
+                  <tr key={emp.id} className={!emp.active ? 'opacity-60' : ''}>
+                    <td className="px-3 py-2 font-medium text-[#101828] dark:text-slate-100">{emp.name}</td>
+                    <td className="px-3 py-2 text-slate-600 dark:text-slate-300">{emp.role}</td>
+                    <td className="px-3 py-2">
+                      <span
+                        className={`font-semibold ${
+                          emp.active ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'
+                        }`}
+                      >
+                        {emp.active ? 'Active' : 'Inactive'}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2 text-right whitespace-nowrap space-x-2.5">
+                      <button
+                        type="button"
+                        onClick={() => startEditEmployee(emp)}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-[#4F46E5] dark:text-[#818CF8] hover:underline"
+                      >
+                        <Edit2 className="w-3 h-3" />
+                        Edit / Reset PIN
+                      </button>
+                      {emp.id !== user?.id && (
+                        <button
+                          type="button"
+                          onClick={() => void updateEmployee(emp.id, { active: !emp.active })}
+                          className={`text-xs font-medium hover:underline ${
+                            emp.active ? 'text-red-600 dark:text-red-400' : 'text-emerald-600 dark:text-emerald-400'
+                          }`}
+                        >
+                          {emp.active ? 'Deactivate' : 'Activate'}
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {editingEmp && (
+            <form
+              onSubmit={handleSaveEditEmployee}
+              className="rounded-lg border border-indigo-200 dark:border-indigo-900 bg-indigo-50/40 dark:bg-indigo-950/20 p-3.5 space-y-3"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-[#101828] dark:text-slate-100">
+                  Edit Employee: {editingEmp.name}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setEditingEmp(null)}
+                  aria-label="Close edit employee"
+                  className="text-slate-400 hover:text-slate-700"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label htmlFor="edit-emp-name" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Employee Name
+                  </label>
+                  <input
+                    id="edit-emp-name"
+                    type="text"
+                    required
+                    value={editName}
+                    onChange={(e) => setEditName(e.target.value)}
+                    placeholder="Employee name"
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs text-[#101828] dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-emp-pin" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Reset 6-Digit PIN (optional)
+                  </label>
+                  <input
+                    id="edit-emp-pin"
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={6}
+                    autoComplete="new-password"
+                    value={editPin}
+                    onChange={(e) => setEditPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="Enter new 6-digit PIN"
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-mono tracking-widest text-[#101828] dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-emp-role" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Role
+                  </label>
+                  <select
+                    id="edit-emp-role"
+                    value={editRole}
+                    disabled={editingEmp.id === user?.id}
+                    onChange={(e) => setEditRole(e.target.value as EmployeeRole)}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs text-[#101828] dark:text-slate-100 disabled:opacity-60"
+                  >
+                    <option value="Employee">Employee</option>
+                    <option value="Admin">Admin</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="edit-emp-status" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Status
+                  </label>
+                  <select
+                    id="edit-emp-status"
+                    value={editActive ? 'Active' : 'Inactive'}
+                    disabled={editingEmp.id === user?.id}
+                    onChange={(e) => setEditActive(e.target.value === 'Active')}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs text-[#101828] dark:text-slate-100 disabled:opacity-60"
+                  >
+                    <option value="Active">Active</option>
+                    <option value="Inactive">Inactive</option>
+                  </select>
+                </div>
+              </div>
+              {editError && <p className="text-xs text-red-600 dark:text-red-400">{editError}</p>}
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingEmp(null)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="rounded-lg bg-[#4F46E5] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#4338CA]"
+                >
+                  Save Changes
+                </button>
+              </div>
+            </form>
+          )}
+        </section>
+      )}
+
+      {/* 2. Change PIN */}
+      <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#101828] p-4 space-y-3">
         <div className="flex items-center gap-2">
-          <Clock className="w-4 h-4 text-[#6366F1]" />
-          <h2 className="text-sm font-semibold text-[#101828] dark:text-slate-100">
-            Date Format, Time Zone &amp; Default Reminders
-          </h2>
+          <KeyRound className="w-4 h-4 text-[#4F46E5]" />
+          <h2 className="text-sm font-bold text-[#101828] dark:text-slate-50">Change PIN</h2>
         </div>
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-          <div>
-            <label htmlFor="set-date-format" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-              Date Format
-            </label>
-            <select
-              id="set-date-format"
-              value={settings.dateFormat}
-              onChange={(e) => void updateSettings({ dateFormat: e.target.value as DateFormatPreference })}
-              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm text-[#101828] dark:text-slate-100"
-            >
-              <option value="DD/MM/YYYY">DD/MM/YYYY (Default)</option>
-              <option value="MM/DD/YYYY">MM/DD/YYYY</option>
-              <option value="YYYY-MM-DD">YYYY-MM-DD</option>
-            </select>
-          </div>
-
-          <div>
-            <label htmlFor="set-timezone" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-              Time Zone
-            </label>
-            <select
-              id="set-timezone"
-              value={settings.timezone}
-              onChange={(e) => void updateSettings({ timezone: e.target.value })}
-              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm text-[#101828] dark:text-slate-100"
-            >
-              {COMMON_TIMEZONES.map((tz) => (
-                <option key={tz} value={tz}>
-                  {tz}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <label htmlFor="set-default-rem" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-              Default Reminder Lead Time
-            </label>
-            <select
-              id="set-default-rem"
-              value={settings.defaultReminderMinutes}
-              onChange={(e) => void updateSettings({ defaultReminderMinutes: Number(e.target.value) })}
-              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm text-[#101828] dark:text-slate-100"
-            >
-              <option value={0}>At deadline</option>
-              <option value={5}>5 minutes before</option>
-              <option value={15}>15 minutes before</option>
-              <option value={30}>30 minutes before</option>
-              <option value={60}>1 hour before</option>
-              <option value={1440}>1 day before</option>
-            </select>
-          </div>
-        </div>
-
-        <div className="pt-2 flex flex-col sm:flex-row gap-4">
-          <label className="inline-flex items-center gap-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={settings.notificationsEnabled}
-              onChange={(e) => void updateSettings({ notificationsEnabled: e.target.checked })}
-              className="rounded border-slate-300 text-[#6366F1] focus:ring-[#6366F1]"
-            />
-            <Bell className="w-3.5 h-3.5 text-[#6366F1]" />
-            Enable in-app &amp; push task notifications
-          </label>
-        </div>
-      </section>
-
-      {/* Workspace Settings */}
-      <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#101828] p-5">
-        <div className="flex items-center gap-2 mb-4">
-          <Building2 className="w-4 h-4 text-[#6366F1]" />
-          <h2 className="text-sm font-semibold text-[#101828] dark:text-slate-100">Workspace Settings</h2>
-        </div>
-        <form onSubmit={handleSaveWorkspace} className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label htmlFor="set-ws-name" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-                Workspace Name
-              </label>
-              <input
-                id="set-ws-name"
-                type="text"
-                value={wsName}
-                onChange={(e) => setWsName(e.target.value)}
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm text-[#101828] dark:text-slate-100"
-              />
-            </div>
-            <div>
-              <label htmlFor="set-ws-desc" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-                Description
-              </label>
-              <input
-                id="set-ws-desc"
-                type="text"
-                value={wsDesc}
-                onChange={(e) => setWsDesc(e.target.value)}
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm text-[#101828] dark:text-slate-100"
-              />
-            </div>
-          </div>
-          <button
-            type="submit"
-            className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
-          >
-            Update Workspace
-          </button>
-        </form>
-      </section>
-
-      {/* 4-Digit PIN Access */}
-      <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#101828] p-5">
-        <div className="flex items-center gap-2 mb-3">
-          <KeyRound className="w-4 h-4 text-[#6366F1]" />
-          <h2 className="text-sm font-semibold text-[#101828] dark:text-slate-100">4-Digit PIN Access</h2>
-        </div>
-        <form onSubmit={handlePinChange} className="flex flex-col sm:flex-row gap-3">
+        <form onSubmit={handleChangePin} className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
           <input
             type="password"
             inputMode="numeric"
-            maxLength={4}
-            aria-label="Current 4-digit PIN"
+            pattern="\d{6}"
+            maxLength={6}
+            required
+            aria-label="Current 6-digit PIN"
             value={currentPin}
-            onChange={(e) => setCurrentPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+            onChange={(e) => setCurrentPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
             placeholder="Current PIN"
-            className="sm:w-40 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm font-mono tabular-nums text-[#101828] dark:text-slate-100"
+            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-mono tracking-widest text-[#101828] dark:text-slate-100"
           />
           <input
             type="password"
             inputMode="numeric"
-            maxLength={4}
-            aria-label="New 4-digit PIN"
+            pattern="\d{6}"
+            maxLength={6}
+            required
+            aria-label="New 6-digit PIN"
             value={newPin}
-            onChange={(e) => setNewPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-            placeholder="New 4-digit PIN"
-            className="sm:w-44 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm font-mono tabular-nums text-[#101828] dark:text-slate-100"
+            onChange={(e) => setNewPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+            placeholder="New 6-digit PIN"
+            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-mono tracking-widest text-[#101828] dark:text-slate-100"
+          />
+          <input
+            type="password"
+            inputMode="numeric"
+            pattern="\d{6}"
+            maxLength={6}
+            required
+            aria-label="Confirm new 6-digit PIN"
+            value={confirmNewPin}
+            onChange={(e) => setConfirmNewPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+            placeholder="Confirm new PIN"
+            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-mono tracking-widest text-[#101828] dark:text-slate-100"
           />
           <button
             type="submit"
-            className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+            className="rounded-lg bg-[#101828] dark:bg-[#4F46E5] px-4 py-1.5 text-xs font-semibold text-white hover:opacity-90 whitespace-nowrap"
           >
             Update PIN
           </button>
         </form>
-        {pinStatus && <p className="mt-2 text-xs text-slate-600 dark:text-slate-300">{pinStatus}</p>}
+        {pinError && <p className="text-xs text-red-600 dark:text-red-400">{pinError}</p>}
+        {pinMessage && <p className="text-xs text-emerald-600 dark:text-emerald-400">{pinMessage}</p>}
       </section>
 
-      {/* Install Application + Data Export + Lock App */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-        <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#101828] p-5 space-y-3">
-          <div className="flex items-center gap-2">
-            <Smartphone className="w-4 h-4 text-[#6366F1]" />
-            <h2 className="text-sm font-semibold text-[#101828] dark:text-slate-100">Install Application (PWA)</h2>
-          </div>
-          <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-            Install iTask on Android Chrome, desktop Chrome/Edge, or iOS Safari for standalone launch, offline access, and push alerts.
-          </p>
-          <PWAInstallButton variant="settings" />
-        </section>
+      {/* 3. Light / Dark Theme */}
+      <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#101828] p-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-sm font-bold text-[#101828] dark:text-slate-50">Theme</h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400">Switch between Light and Dark mode.</p>
+        </div>
+        <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 p-0.5 bg-slate-50 dark:bg-slate-900">
+          <button
+            type="button"
+            onClick={() => setTheme('light')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors ${
+              theme === 'light'
+                ? 'bg-white dark:bg-slate-800 text-[#101828] dark:text-white shadow-xs'
+                : 'text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            <Sun className="w-3.5 h-3.5" />
+            Light
+          </button>
+          <button
+            type="button"
+            onClick={() => setTheme('dark')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors ${
+              theme === 'dark'
+                ? 'bg-white dark:bg-slate-800 text-[#101828] dark:text-white shadow-xs'
+                : 'text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            <Moon className="w-3.5 h-3.5" />
+            Dark
+          </button>
+        </div>
+      </section>
 
-        <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#101828] p-5 space-y-3">
+      {/* 4. Enable Notifications */}
+      <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#101828] p-4 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <Bell className="w-4 h-4 text-[#4F46E5]" />
+              <h2 className="text-sm font-bold text-[#101828] dark:text-slate-50">Enable Notifications</h2>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Receive desktop and mobile push notifications when task reminders are due.
+            </p>
+          </div>
           <div className="flex items-center gap-2">
-            <Download className="w-4 h-4 text-[#6366F1]" />
-            <h2 className="text-sm font-semibold text-[#101828] dark:text-slate-100">Data Export &amp; Session</h2>
-          </div>
-          <div className="flex flex-wrap gap-2">
+            {pushStatus.subscribed && (
+              <button
+                type="button"
+                disabled={pushBusy}
+                onClick={handleTestPush}
+                className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                Send Test
+              </button>
+            )}
             <button
               type="button"
-              onClick={handleExportCsv}
-              className="rounded-lg border border-slate-200 dark:border-slate-700 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+              disabled={pushBusy || !pushStatus.supported}
+              onClick={handleTogglePush}
+              className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors disabled:opacity-50 ${
+                pushStatus.subscribed
+                  ? 'border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  : 'bg-[#4F46E5] text-white hover:bg-[#4338CA]'
+              }`}
             >
-              Export Tasks CSV
-            </button>
-            <button
-              type="button"
-              onClick={handleExportJson}
-              className="rounded-lg border border-slate-200 dark:border-slate-700 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
-            >
-              Export JSON Backup
-            </button>
-            <button
-              type="button"
-              onClick={() => void logout()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#EF4444]/30 px-3.5 py-2 text-xs font-semibold text-[#EF4444] hover:bg-[#FEF2F2] dark:hover:bg-[#EF4444]/10"
-            >
-              <Lock className="w-3.5 h-3.5" />
-              Lock iTask
+              {pushBusy ? 'Updating...' : pushStatus.subscribed ? 'Disable Notifications' : 'Enable Notifications'}
             </button>
           </div>
-        </section>
-      </div>
+        </div>
+        {pushMessage && <p className="text-xs text-slate-600 dark:text-slate-300">{pushMessage}</p>}
+      </section>
+
+      {/* 5. Install Application */}
+      <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#101828] p-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2">
+            <Smartphone className="w-4 h-4 text-[#4F46E5]" />
+            <h2 className="text-sm font-bold text-[#101828] dark:text-slate-50">Install Application</h2>
+          </div>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+            {isInstalled
+              ? 'iTask is installed on this device.'
+              : isIOS
+              ? 'In Safari, tap Share and choose "Add to Home Screen".'
+              : 'Install iTask on Android Chrome, desktop Chrome, or Edge for standalone use.'}
+          </p>
+        </div>
+
+        {isInstalled ? (
+          <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+            <Check className="w-4 h-4" />
+            Installed
+          </span>
+        ) : isInstallable ? (
+          <button
+            type="button"
+            onClick={() => void install()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#4F46E5] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#4338CA] whitespace-nowrap"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Install iTask
+          </button>
+        ) : (
+          <span className="text-xs text-slate-500 dark:text-slate-400">
+            Use browser menu → Install app
+          </span>
+        )}
+      </section>
+
+      {/* 6. Logout */}
+      <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#101828] p-4 flex items-center justify-between gap-3">
+        <div>
+          <h2 className="text-sm font-bold text-[#101828] dark:text-slate-50">Logout</h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400">Sign out of your account on this device.</p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void logout()}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 dark:border-red-900 px-3.5 py-1.5 text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 whitespace-nowrap"
+        >
+          <LogOut className="w-3.5 h-3.5" />
+          Logout
+        </button>
+      </section>
     </div>
   );
 };

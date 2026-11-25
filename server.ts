@@ -3,7 +3,16 @@ import crypto from 'crypto';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import * as webpush from 'web-push';
+import {
+  AuthService,
+  hashPin,
+  isValidPin,
+  verifyPin,
+  type AuthenticatedRequest,
+} from './server/services/authService.ts';
+import { DataService, migrateImportance, migrateStatus, toPublicEmployee } from './server/services/dataService.ts';
+import { isSafePushEndpoint, ReminderService } from './server/services/reminderService.ts';
+import type { EmployeeRole } from './server/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -11,376 +20,568 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-// Configure VAPID keys from environment or generate ephemeral runtime pair for preview
-const envPublic = process.env.VAPID_PUBLIC_KEY?.trim();
-const envPrivate = process.env.VAPID_PRIVATE_KEY?.trim();
-const vapidSubject = process.env.VAPID_SUBJECT?.trim() || 'mailto:notifications@itask.app';
-
-const vapidKeys =
-  envPublic && envPrivate
-    ? { publicKey: envPublic, privateKey: envPrivate }
-    : webpush.generateVAPIDKeys();
-
-webpush.setVapidDetails(vapidSubject, vapidKeys.publicKey, vapidKeys.privateKey);
-
-interface StoredSubscription {
-  userId: string;
-  endpoint: string;
-  keys: {
-    p256dh: string;
-    auth: string;
-  };
-  createdAt: string;
-}
-
-interface ScheduledReminder {
-  id: string;
-  userId: string;
-  workspaceId: string;
-  taskId: string;
-  taskTitle: string;
-  taskPriority: string;
-  dueDate?: string;
-  dueTime?: string;
-  triggerAt: string;
-  label?: string;
-  recurrence: 'none' | 'daily' | 'weekly' | 'monthly';
-  status: 'scheduled' | 'sent' | 'snoozed' | 'dismissed';
-  dedupeKey: string;
-}
-
-interface PendingClientAction {
-  id: string;
-  userId: string;
-  taskId: string;
-  reminderId?: string;
-  action: 'complete' | 'snooze_10' | 'snooze_60';
-  createdAt: string;
-}
-
-// Server-side 4-digit PIN credential (hashed with salted scrypt, never exposed to client)
-const PIN_REGEX = /^\d{4}$/;
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
-const RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
-const RATE_LIMIT_MAX_FAILURES = 10;
-
-interface HashedPinRecord {
-  salt: Buffer;
-  hash: Buffer;
-}
-
-function hashPin(pin: string): HashedPinRecord {
-  const salt = crypto.randomBytes(16);
-  const hash = crypto.scryptSync(pin, salt, 32);
-  return { salt, hash };
-}
-
-function resolveInitialPin(): string {
-  const fromEnv = process.env.ITASK_ACCESS_PIN?.trim();
-  if (fromEnv && PIN_REGEX.test(fromEnv)) {
-    return fromEnv;
-  }
-  return '1000';
-}
-
-const isEnvPinLocked = Boolean(process.env.ITASK_ACCESS_PIN?.trim() && PIN_REGEX.test(process.env.ITASK_ACCESS_PIN.trim()));
-let activePinRecord: HashedPinRecord = hashPin(resolveInitialPin());
-
-function verifyPinValue(candidate: string): boolean {
-  if (!PIN_REGEX.test(candidate)) return false;
-  const candidateHash = crypto.scryptSync(candidate, activePinRecord.salt, 32);
-  return crypto.timingSafeEqual(candidateHash, activePinRecord.hash);
-}
-
-interface ActiveSession {
-  token: string;
-  createdAt: number;
-  expiresAt: number;
-}
-
-// Server-side in-memory stores with deduplication & session tracking
-const activeSessions = new Map<string, ActiveSession>();
-const pinFailuresByIp = new Map<string, { count: number; resetAt: number }>();
-const subscriptionsByUser = new Map<string, Map<string, StoredSubscription>>();
-const remindersById = new Map<string, ScheduledReminder>();
-const deliveredDedupeKeys = new Set<string>();
-const pendingActionsByUser = new Map<string, PendingClientAction[]>();
-
-function getClientIp(req: express.Request): string {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.length > 0) {
-    return forwarded.split(',')[0].trim();
-  }
-  return req.ip || req.socket.remoteAddress || 'unknown';
-}
-
-function isRateLimited(ip: string): boolean {
-  const now = Date.now();
-  const entry = pinFailuresByIp.get(ip);
-  if (!entry) return false;
-  if (now > entry.resetAt) {
-    pinFailuresByIp.delete(ip);
-    return false;
-  }
-  return entry.count >= RATE_LIMIT_MAX_FAILURES;
-}
-
-function recordPinFailure(ip: string) {
-  const now = Date.now();
-  const entry = pinFailuresByIp.get(ip);
-  if (!entry || now > entry.resetAt) {
-    pinFailuresByIp.set(ip, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
-  } else {
-    entry.count += 1;
-  }
-}
-
-function extractBearerToken(req: express.Request): string | null {
-  const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) return null;
-  const token = header.slice(7).trim();
-  return token.length >= 32 && token.length <= 128 ? token : null;
-}
-
-function requirePinSession(req: express.Request, res: express.Response, next: express.NextFunction) {
-  const token = extractBearerToken(req);
-  if (!token) {
-    res.status(401).json({ error: 'Authentication required' });
-    return;
-  }
-  const session = activeSessions.get(token);
-  if (!session || Date.now() > session.expiresAt) {
-    if (session) activeSessions.delete(token);
-    res.status(401).json({ error: 'Session expired. Please enter your PIN.' });
-    return;
-  }
-  next();
-}
-
-/**
- * Validate Web Push endpoint URL to prevent SSRF against private/loopback networks.
- */
-function isSafePushEndpoint(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'https:') return false;
-    const host = parsed.hostname.toLowerCase();
-    if (
-      host === 'localhost' ||
-      host === '0.0.0.0' ||
-      host === '127.0.0.1' ||
-      host === '::1' ||
-      host === '[::1]' ||
-      host.startsWith('10.') ||
-      host.startsWith('127.') ||
-      host.startsWith('192.168.') ||
-      host.startsWith('169.254.') ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
-      /^\[?(fc|fd|fe80|::ffff:)/i.test(host) ||
-      host.endsWith('.local') ||
-      host.endsWith('.internal')
-    ) {
-      return false;
-    }
-    return host.includes('.');
-  } catch {
-    return false;
-  }
-}
-
 function isValidId(value: unknown): value is string {
   return typeof value === 'string' && value.length >= 1 && value.length <= 128 && /^[a-zA-Z0-9_\-]+$/.test(value);
 }
 
-function computeNextRecurrenceIso(iso: string, recurrence: ScheduledReminder['recurrence']): string | null {
-  if (recurrence === 'none') return null;
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return null;
-  if (recurrence === 'daily') date.setUTCDate(date.getUTCDate() + 1);
-  if (recurrence === 'weekly') date.setUTCDate(date.getUTCDate() + 7);
-  if (recurrence === 'monthly') date.setUTCMonth(date.getUTCMonth() + 1);
-  return date.toISOString();
+function isValidDateYmd(value: unknown): boolean {
+  if (value === '' || value === undefined || value === null) return true;
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
 }
 
-async function sendPushToUser(userId: string, payload: Record<string, unknown>): Promise<{ sent: number; failed: number }> {
-  const userSubs = subscriptionsByUser.get(userId);
-  if (!userSubs || userSubs.size === 0) {
-    return { sent: 0, failed: 0 };
-  }
-
-  let sent = 0;
-  let failed = 0;
-  const serialized = JSON.stringify(payload);
-
-  for (const [endpoint, sub] of userSubs.entries()) {
-    try {
-      await webpush.sendNotification(
-        {
-          endpoint: sub.endpoint,
-          keys: sub.keys,
-        },
-        serialized,
-        { TTL: 3600 }
-      );
-      sent += 1;
-    } catch (err: unknown) {
-      failed += 1;
-      const statusCode = (err as { statusCode?: number })?.statusCode;
-      if (statusCode === 404 || statusCode === 410) {
-        userSubs.delete(endpoint);
-      }
-    }
-  }
-
-  return { sent, failed };
+function isValidIsoOrEmpty(value: unknown): boolean {
+  if (value === '' || value === undefined || value === null) return true;
+  return typeof value === 'string' && !Number.isNaN(Date.parse(value));
 }
-
-/**
- * Server-side scheduled reminder processor (runs every 15 seconds).
- * Enforces dedupeKey tracking to prevent duplicate reminder deliveries.
- */
-async function processDueReminders() {
-  const nowMs = Date.now();
-  for (const reminder of remindersById.values()) {
-    if (reminder.status !== 'scheduled' && reminder.status !== 'snoozed') continue;
-    const triggerMs = Date.parse(reminder.triggerAt);
-    if (Number.isNaN(triggerMs) || triggerMs > nowMs) continue;
-
-    if (deliveredDedupeKeys.has(reminder.dedupeKey)) {
-      reminder.status = 'sent';
-      continue;
-    }
-
-    if (deliveredDedupeKeys.size > 5000) {
-      deliveredDedupeKeys.clear();
-    }
-    deliveredDedupeKeys.add(reminder.dedupeKey);
-    const dueSummary = reminder.dueDate
-      ? `Due ${reminder.dueDate}${reminder.dueTime ? ` at ${reminder.dueTime}` : ''}`
-      : 'Scheduled reminder';
-
-    await sendPushToUser(reminder.userId, {
-      title: reminder.taskTitle,
-      body: `${reminder.taskPriority} priority · ${reminder.label || 'Reminder'} · ${dueSummary}`,
-      priority: reminder.taskPriority,
-      taskId: reminder.taskId,
-      reminderId: reminder.id,
-      workspaceId: reminder.workspaceId,
-      userId: reminder.userId,
-      dueDate: reminder.dueDate || '',
-      dueTime: reminder.dueTime || '',
-      icon: '/pwa-192x192.png',
-      badge: '/pwa-192x192.png',
-      tag: reminder.dedupeKey,
-      url: `/?task=${encodeURIComponent(reminder.taskId)}`,
-    });
-
-    const nextIso = computeNextRecurrenceIso(reminder.triggerAt, reminder.recurrence);
-    if (nextIso) {
-      reminder.triggerAt = nextIso;
-      reminder.dedupeKey = `${reminder.taskId}_${reminder.id}_${nextIso}`;
-      reminder.status = 'scheduled';
-    } else {
-      reminder.status = 'sent';
-    }
-  }
-}
-
-setInterval(() => {
-  void processDueReminders();
-}, 15_000);
 
 async function startServer() {
+  const dataService = new DataService(__dirname);
+  const authService = new AuthService(dataService);
+  const reminderService = new ReminderService(dataService);
+  reminderService.startScheduler();
+
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: '256kb' }));
 
-  // Health check
+  // ---- Health ----
   app.get('/api/health', (_req, res) => {
     res.json({
       status: 'ok',
-      pushReady: Boolean(vapidKeys.publicKey),
-      configuredViaEnv: Boolean(envPublic && envPrivate),
-      scheduledReminders: remindersById.size,
+      initialized: dataService.hasAnyEmployees(),
+      pushReady: Boolean(reminderService.getPublicVapidKey()),
     });
   });
 
-  // Verify 4-digit PIN and issue in-memory Bearer session token
-  app.post('/api/auth/verify-pin', (req, res) => {
-    const ip = getClientIp(req);
-    if (isRateLimited(ip)) {
-      res.status(429).json({ error: 'Too many incorrect attempts. Please wait a few minutes and try again.' });
-      return;
-    }
-
-    const rawPin = req.body?.pin;
-    if (typeof rawPin !== 'string' || !PIN_REGEX.test(rawPin)) {
-      res.status(400).json({ error: 'Please enter a valid 4-digit PIN.' });
-      return;
-    }
-
-    if (!verifyPinValue(rawPin)) {
-      recordPinFailure(ip);
-      res.status(401).json({ error: 'Incorrect PIN. Please try again.' });
-      return;
-    }
-
-    pinFailuresByIp.delete(ip);
-    const token = crypto.randomBytes(32).toString('hex');
-    const now = Date.now();
-    if (activeSessions.size > 500) {
-      for (const [k, s] of activeSessions.entries()) {
-        if (now > s.expiresAt) activeSessions.delete(k);
-      }
-    }
-    activeSessions.set(token, { token, createdAt: now, expiresAt: now + SESSION_TTL_MS });
-    res.json({ ok: true, token, expiresAt: now + SESSION_TTL_MS });
+  // ---- PIN Authentication ----
+  app.get('/api/auth/status', (req, res) => {
+    const initialized = dataService.hasAnyEmployees();
+    const resolved = initialized ? authService.resolveAuthenticatedUser(req) : null;
+    res.json({
+      initialized,
+      authenticated: Boolean(resolved),
+      user: resolved ? resolved.user : null,
+    });
   });
 
-  // Revoke current session token
+  // Secure one-time first Administrator setup (no hardcoded default PIN)
+  app.post('/api/auth/setup-admin', (req, res) => {
+    if (dataService.hasAnyEmployees()) {
+      res.status(409).json({ error: 'Administrator is already configured. Please enter your 6-digit PIN.' });
+      return;
+    }
+
+    const { name, pin } = req.body ?? {};
+    if (typeof name !== 'string' || name.trim().length < 2 || name.trim().length > 100) {
+      res.status(400).json({ error: 'Please enter a valid administrator name (2–100 characters).' });
+      return;
+    }
+    if (!isValidPin(pin)) {
+      res.status(400).json({ error: 'PIN must be exactly 6 numerical digits.' });
+      return;
+    }
+
+    const { salt, hash } = hashPin(pin);
+    const now = new Date().toISOString();
+    const admin = dataService.createEmployee({
+      id: `emp_${crypto.randomBytes(6).toString('hex')}`,
+      name: name.trim(),
+      role: 'Admin',
+      active: true,
+      pinSalt: salt,
+      pinHash: hash,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const session = authService.createSession(admin.id, admin.role);
+    authService.setSessionCookie(req, res, session.token);
+    res.status(201).json({ token: session.token, user: admin });
+  });
+
+  // 6-digit PIN-only login with automatic employee identification & 5-attempt lockout
+  app.post('/api/auth/login', (req, res) => {
+    const ip = authService.getClientIp(req);
+    const lock = authService.getLockoutStatus(ip);
+    if (lock.locked) {
+      const mins = Math.max(1, Math.ceil(lock.retryAfterSeconds / 60));
+      res.status(429).json({
+        error: `Too many incorrect PIN attempts. Login is temporarily locked for ${mins} minute${mins === 1 ? '' : 's'}.`,
+        retryAfterSeconds: lock.retryAfterSeconds,
+      });
+      return;
+    }
+
+    const { pin } = req.body ?? {};
+    if (!isValidPin(pin)) {
+      res.status(400).json({ error: 'Please enter a 6-digit numerical PIN.' });
+      return;
+    }
+
+    const employee = authService.findEmployeeByPin(pin);
+    if (!employee) {
+      const result = authService.recordFailure(ip);
+      if (result.locked) {
+        const mins = Math.max(1, Math.ceil(result.retryAfterSeconds / 60));
+        res.status(429).json({
+          error: `Too many incorrect PIN attempts. Login is temporarily locked for ${mins} minute${mins === 1 ? '' : 's'}.`,
+          retryAfterSeconds: result.retryAfterSeconds,
+          remainingAttempts: 0,
+        });
+        return;
+      }
+      res.status(401).json({
+        error: `Incorrect PIN. ${result.remainingAttempts} attempt${result.remainingAttempts === 1 ? '' : 's'} remaining.`,
+        remainingAttempts: result.remainingAttempts,
+      });
+      return;
+    }
+
+    if (!employee.active) {
+      res.status(403).json({ error: 'This account is inactive. Please contact your administrator.' });
+      return;
+    }
+
+    authService.clearFailures(ip);
+    const session = authService.createSession(employee.id, employee.role);
+    authService.setSessionCookie(req, res, session.token);
+    res.json({ token: session.token, user: toPublicEmployee(employee) });
+  });
+
   app.post('/api/auth/logout', (req, res) => {
-    const token = extractBearerToken(req);
-    if (token) activeSessions.delete(token);
+    const extracted = authService.extractToken(req);
+    if (extracted) {
+      authService.revokeToken(extracted.token);
+    }
+    authService.clearSessionCookie(req, res);
     res.json({ ok: true });
   });
 
-  // Update 4-digit PIN while authenticated
-  app.post('/api/auth/change-pin', requirePinSession, (req, res) => {
-    if (isEnvPinLocked) {
-      res.status(400).json({ error: 'PIN is managed via ITASK_ACCESS_PIN environment variable.' });
-      return;
-    }
+  app.get('/api/auth/me', authService.requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json({ user: req.currentUser });
+  });
+
+  app.post('/api/auth/change-pin', authService.requireAuth, (req: AuthenticatedRequest, res) => {
     const { currentPin, newPin } = req.body ?? {};
-    if (typeof currentPin !== 'string' || !PIN_REGEX.test(currentPin) || typeof newPin !== 'string' || !PIN_REGEX.test(newPin)) {
-      res.status(400).json({ error: 'Both current and new PINs must be 4 digits.' });
+    if (!isValidPin(currentPin) || !isValidPin(newPin)) {
+      res.status(400).json({ error: 'Both current PIN and new PIN must be exactly 6 numerical digits.' });
       return;
     }
-    if (!verifyPinValue(currentPin)) {
+    if (currentPin === newPin) {
+      res.status(400).json({ error: 'New PIN must be different from your current PIN.' });
+      return;
+    }
+
+    const userId = req.currentUser!.id;
+    const record = dataService.findEmployeeById(userId);
+    if (!record || !verifyPin(currentPin, record.pinSalt, record.pinHash)) {
       res.status(401).json({ error: 'Current PIN is incorrect.' });
       return;
     }
-    activePinRecord = hashPin(newPin);
+
+    if (authService.isPinInUse(newPin, userId)) {
+      res.status(409).json({ error: 'This PIN is already assigned to another employee. Choose a different 6-digit PIN.' });
+      return;
+    }
+
+    const { salt, hash } = hashPin(newPin);
+    dataService.updateEmployee(userId, { pinSalt: salt, pinHash: hash });
+    authService.revokeAllForUser(userId, req.sessionTokenHash);
     res.json({ ok: true });
   });
 
-  // Public VAPID key for browser PushManager.subscribe
-  app.get('/api/push/vapid-public-key', (_req, res) => {
+  // ---- Employees ----
+  app.get('/api/employees', authService.requireAuth, (req: AuthenticatedRequest, res) => {
+    const includeInactive = req.currentUser!.role === 'Admin';
+    res.json({ employees: dataService.listEmployees(includeInactive) });
+  });
+
+  app.post('/api/employees', authService.requireAuth, authService.requireAdmin, (req: AuthenticatedRequest, res) => {
+    const { name, pin, role, active } = req.body ?? {};
+    if (typeof name !== 'string' || name.trim().length < 2 || name.trim().length > 100) {
+      res.status(400).json({ error: 'Employee name must be 2–100 characters.' });
+      return;
+    }
+    if (!isValidPin(pin)) {
+      res.status(400).json({ error: 'PIN must be exactly 6 numerical digits.' });
+      return;
+    }
+    if (authService.isPinInUse(pin)) {
+      res.status(409).json({ error: 'This 6-digit PIN is already in use by another employee.' });
+      return;
+    }
+
+    const normalizedRole: EmployeeRole = role === 'Admin' ? 'Admin' : 'Employee';
+    const isActive = active === undefined ? true : Boolean(active);
+    const { salt, hash } = hashPin(pin);
+    const now = new Date().toISOString();
+    const created = dataService.createEmployee({
+      id: `emp_${crypto.randomBytes(6).toString('hex')}`,
+      name: name.trim(),
+      role: normalizedRole,
+      active: isActive,
+      pinSalt: salt,
+      pinHash: hash,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    res.status(201).json({ employee: created });
+  });
+
+  app.patch(
+    '/api/employees/:id',
+    authService.requireAuth,
+    authService.requireAdmin,
+    (req: AuthenticatedRequest, res) => {
+      const id = req.params.id;
+      if (!isValidId(id)) {
+        res.status(400).json({ error: 'Invalid employee ID.' });
+        return;
+      }
+
+      const existing = dataService.findEmployeeById(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Employee not found.' });
+        return;
+      }
+
+      const { name, pin, role, active } = req.body ?? {};
+      const patch: Record<string, unknown> = {};
+
+      if (name !== undefined) {
+        if (typeof name !== 'string' || name.trim().length < 2 || name.trim().length > 100) {
+          res.status(400).json({ error: 'Employee name must be 2–100 characters.' });
+          return;
+        }
+        patch.name = name.trim();
+      }
+
+      if (role !== undefined) {
+        if (role !== 'Admin' && role !== 'Employee') {
+          res.status(400).json({ error: 'Role must be Admin or Employee.' });
+          return;
+        }
+        if (id === req.currentUser!.id && role !== 'Admin') {
+          res.status(400).json({ error: 'You cannot remove your own Admin role.' });
+          return;
+        }
+        patch.role = role;
+      }
+
+      if (active !== undefined) {
+        if (typeof active !== 'boolean') {
+          res.status(400).json({ error: 'Status must be Active or Inactive.' });
+          return;
+        }
+        if (id === req.currentUser!.id && !active) {
+          res.status(400).json({ error: 'You cannot deactivate your own account.' });
+          return;
+        }
+        patch.active = active;
+        if (!active) {
+          authService.revokeAllForUser(id);
+        }
+      }
+
+      if (pin !== undefined && pin !== '') {
+        if (!isValidPin(pin)) {
+          res.status(400).json({ error: 'Reset PIN must be exactly 6 numerical digits.' });
+          return;
+        }
+        if (authService.isPinInUse(pin, id)) {
+          res.status(409).json({ error: 'This 6-digit PIN is already in use by another employee.' });
+          return;
+        }
+        const { salt, hash } = hashPin(pin);
+        patch.pinSalt = salt;
+        patch.pinHash = hash;
+        authService.revokeAllForUser(id, id === req.currentUser!.id ? req.sessionTokenHash : undefined);
+      }
+
+      const updated = dataService.updateEmployee(id, patch);
+      res.json({ employee: updated });
+    }
+  );
+
+  // ---- Unified Sync Endpoint ----
+  app.get('/api/sync', authService.requireAuth, (req: AuthenticatedRequest, res) => {
+    const isAdmin = req.currentUser!.role === 'Admin';
     res.json({
-      publicKey: vapidKeys.publicKey,
-      configuredViaEnv: Boolean(envPublic && envPrivate),
+      user: req.currentUser,
+      employees: dataService.listEmployees(isAdmin),
+      tasks: dataService.listTasks(),
+      comments: dataService.listComments(),
+      notifications: dataService.listNotificationsForUser(req.currentUser!.id),
     });
   });
 
-  // Register Web Push subscription
-  app.post('/api/push/subscribe', requirePinSession, (req, res) => {
-    const { userId, subscription } = req.body ?? {};
-    if (!isValidId(userId)) {
-      res.status(400).json({ error: 'Invalid userId' });
+  // ---- Tasks ----
+  app.post('/api/tasks', authService.requireAuth, (req: AuthenticatedRequest, res) => {
+    const user = req.currentUser!;
+    const { title, importance, assignedTo, dueDate, status, comment, reminderAt } = req.body ?? {};
+
+    if (typeof title !== 'string' || title.trim().length === 0 || title.trim().length > 200) {
+      res.status(400).json({ error: 'Task Name is required (1–200 characters).' });
       return;
     }
-    const endpoint = subscription?.endpoint;
-    const p256dh = subscription?.keys?.p256dh;
-    const authKey = subscription?.keys?.auth;
+    if (!isValidDateYmd(dueDate)) {
+      res.status(400).json({ error: 'Due Date must be in YYYY-MM-DD format.' });
+      return;
+    }
+    if (!isValidIsoOrEmpty(reminderAt)) {
+      res.status(400).json({ error: 'Invalid reminder date and time.' });
+      return;
+    }
+
+    let assigneeId = '';
+    let assigneeName = '';
+    if (typeof assignedTo === 'string' && assignedTo.trim()) {
+      const emp = dataService.findEmployeeById(assignedTo.trim());
+      if (emp && emp.active) {
+        assigneeId = emp.id;
+        assigneeName = emp.name;
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const normalizedStatus = status ? migrateStatus(status) : 'Pending';
+    const taskId = `tsk_${crypto.randomBytes(6).toString('hex')}`;
+
+    const task = dataService.createTask({
+      id: taskId,
+      title: title.trim(),
+      importance: importance ? migrateImportance(importance) : 'Medium',
+      createdBy: user.id,
+      createdByName: user.name,
+      createdOn: nowIso,
+      assignedTo: assigneeId,
+      assignedToName: assigneeName,
+      dueDate: typeof dueDate === 'string' ? dueDate : '',
+      status: normalizedStatus,
+      completedAt: normalizedStatus === 'Completed' ? nowIso : '',
+      reminderAt: typeof reminderAt === 'string' && reminderAt ? new Date(reminderAt).toISOString() : '',
+      reminderSent: false,
+      updatedAt: nowIso,
+    });
+
+    let createdComment = null;
+    if (typeof comment === 'string' && comment.trim()) {
+      createdComment = dataService.addComment({
+        id: `cmt_${crypto.randomBytes(6).toString('hex')}`,
+        taskId: task.id,
+        authorId: user.id,
+        authorName: user.name,
+        body: comment.trim().slice(0, 1500),
+        createdAt: nowIso,
+      });
+    }
+
+    if (assigneeId && assigneeId !== user.id) {
+      dataService.createNotification({
+        id: `ntf_${crypto.randomBytes(6).toString('hex')}`,
+        userId: assigneeId,
+        taskId: task.id,
+        title: 'Task Assigned',
+        message: `${user.name} assigned "${task.title}" to you.`,
+        read: false,
+        createdAt: nowIso,
+      });
+    }
+
+    res.status(201).json({ task, comment: createdComment });
+  });
+
+  app.patch('/api/tasks/:id', authService.requireAuth, (req: AuthenticatedRequest, res) => {
+    const id = req.params.id;
+    if (!isValidId(id)) {
+      res.status(400).json({ error: 'Invalid task ID.' });
+      return;
+    }
+
+    const existing = dataService.findTaskById(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Task not found.' });
+      return;
+    }
+
+    const user = req.currentUser!;
+    const canEdit =
+      user.role === 'Admin' ||
+      existing.createdBy === user.id ||
+      existing.assignedTo === user.id ||
+      existing.assignedTo === '';
+
+    if (!canEdit) {
+      res.status(403).json({ error: 'You are not authorized to update this task.' });
+      return;
+    }
+
+    const { title, importance, assignedTo, dueDate, status, reminderAt } = req.body ?? {};
+    const patch: Record<string, unknown> = {};
+
+    if (title !== undefined) {
+      if (typeof title !== 'string' || title.trim().length === 0 || title.trim().length > 200) {
+        res.status(400).json({ error: 'Task Name must be 1–200 characters.' });
+        return;
+      }
+      patch.title = title.trim();
+    }
+
+    if (importance !== undefined) {
+      patch.importance = migrateImportance(importance);
+    }
+
+    if (dueDate !== undefined) {
+      if (!isValidDateYmd(dueDate)) {
+        res.status(400).json({ error: 'Due Date must be YYYY-MM-DD.' });
+        return;
+      }
+      patch.dueDate = dueDate || '';
+    }
+
+    if (status !== undefined) {
+      patch.status = migrateStatus(status);
+    }
+
+    if (reminderAt !== undefined) {
+      if (!isValidIsoOrEmpty(reminderAt)) {
+        res.status(400).json({ error: 'Invalid reminder date and time.' });
+        return;
+      }
+      patch.reminderAt = reminderAt ? new Date(reminderAt).toISOString() : '';
+    }
+
+    if (assignedTo !== undefined) {
+      if (assignedTo === '' || assignedTo === null) {
+        patch.assignedTo = '';
+        patch.assignedToName = '';
+      } else if (typeof assignedTo === 'string') {
+        const emp = dataService.findEmployeeById(assignedTo);
+        if (!emp || !emp.active) {
+          res.status(400).json({ error: 'Selected employee is not active.' });
+          return;
+        }
+        patch.assignedTo = emp.id;
+        patch.assignedToName = emp.name;
+
+        if (emp.id !== existing.assignedTo && emp.id !== user.id) {
+          dataService.createNotification({
+            id: `ntf_${crypto.randomBytes(6).toString('hex')}`,
+            userId: emp.id,
+            taskId: existing.id,
+            title: 'Task Assigned',
+            message: `${user.name} assigned "${String(patch.title || existing.title)}" to you.`,
+            read: false,
+            createdAt: new Date().toISOString(),
+          });
+        }
+      }
+    }
+
+    const updated = dataService.updateTask(id, patch);
+    res.json({ task: updated });
+  });
+
+  app.delete('/api/tasks/:id', authService.requireAuth, (req: AuthenticatedRequest, res) => {
+    const id = req.params.id;
+    if (!isValidId(id)) {
+      res.status(400).json({ error: 'Invalid task ID.' });
+      return;
+    }
+
+    const existing = dataService.findTaskById(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Task not found.' });
+      return;
+    }
+
+    const user = req.currentUser!;
+    if (user.role !== 'Admin' && existing.createdBy !== user.id) {
+      res.status(403).json({ error: 'Only the task creator or an Admin can delete this task.' });
+      return;
+    }
+
+    dataService.deleteTask(id);
+    res.json({ deleted: true });
+  });
+
+  // ---- Comments ----
+  app.post('/api/tasks/:id/comments', authService.requireAuth, (req: AuthenticatedRequest, res) => {
+    const taskId = req.params.id;
+    if (!isValidId(taskId)) {
+      res.status(400).json({ error: 'Invalid task ID.' });
+      return;
+    }
+
+    const task = dataService.findTaskById(taskId);
+    if (!task) {
+      res.status(404).json({ error: 'Task not found.' });
+      return;
+    }
+
+    const { body } = req.body ?? {};
+    if (typeof body !== 'string' || body.trim().length === 0 || body.trim().length > 1500) {
+      res.status(400).json({ error: 'Comment text is required (max 1500 characters).' });
+      return;
+    }
+
+    const user = req.currentUser!;
+    const nowIso = new Date().toISOString();
+    const comment = dataService.addComment({
+      id: `cmt_${crypto.randomBytes(6).toString('hex')}`,
+      taskId,
+      authorId: user.id,
+      authorName: user.name,
+      body: body.trim(),
+      createdAt: nowIso,
+    });
+
+    const notifyTargets = new Set<string>();
+    if (task.assignedTo && task.assignedTo !== user.id) notifyTargets.add(task.assignedTo);
+    if (task.createdBy && task.createdBy !== user.id) notifyTargets.add(task.createdBy);
+
+    for (const targetUid of notifyTargets) {
+      dataService.createNotification({
+        id: `ntf_${crypto.randomBytes(6).toString('hex')}`,
+        userId: targetUid,
+        taskId: task.id,
+        title: 'New Comment',
+        message: `${user.name} commented on "${task.title}"`,
+        read: false,
+        createdAt: nowIso,
+      });
+    }
+
+    res.status(201).json({ comment });
+  });
+
+  // ---- Notifications ----
+  app.patch('/api/notifications/:id/read', authService.requireAuth, (req: AuthenticatedRequest, res) => {
+    const id = req.params.id;
+    if (!isValidId(id)) {
+      res.status(400).json({ error: 'Invalid notification ID.' });
+      return;
+    }
+    dataService.markNotificationRead(id, req.currentUser!.id);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/notifications/read-all', authService.requireAuth, (req: AuthenticatedRequest, res) => {
+    dataService.markAllNotificationsRead(req.currentUser!.id);
+    res.json({ ok: true });
+  });
+
+  // ---- Web Push Subscriptions ----
+  app.get('/api/push/vapid-public-key', (_req, res) => {
+    res.json({ publicKey: reminderService.getPublicVapidKey() });
+  });
+
+  app.post('/api/push/subscribe', authService.requireAuth, (req: AuthenticatedRequest, res) => {
+    const sub = req.body?.subscription;
+    const endpoint = sub?.endpoint;
+    const p256dh = sub?.keys?.p256dh;
+    const authKey = sub?.keys?.auth;
 
     if (
       typeof endpoint !== 'string' ||
@@ -392,191 +593,48 @@ async function startServer() {
       authKey.length < 8 ||
       authKey.length > 256
     ) {
-      res.status(400).json({ error: 'Invalid Web Push subscription payload' });
+      res.status(400).json({ error: 'Invalid push subscription payload.' });
       return;
     }
 
-    let userSubs = subscriptionsByUser.get(userId);
-    if (!userSubs) {
-      userSubs = new Map();
-      subscriptionsByUser.set(userId, userSubs);
-    }
-    userSubs.set(endpoint, {
-      userId,
+    dataService.upsertPushSubscription({
+      id: `sub_${crypto.randomBytes(6).toString('hex')}`,
+      userId: req.currentUser!.id,
       endpoint,
       keys: { p256dh, auth: authKey },
       createdAt: new Date().toISOString(),
     });
 
-    res.status(201).json({ subscribed: true, deviceCount: userSubs.size });
+    res.status(201).json({ subscribed: true });
   });
 
-  // Unregister Web Push subscription
-  app.post('/api/push/unsubscribe', requirePinSession, (req, res) => {
-    const { userId, endpoint } = req.body ?? {};
-    if (!isValidId(userId) || typeof endpoint !== 'string') {
-      res.status(400).json({ error: 'Invalid unsubscribe payload' });
+  app.post('/api/push/unsubscribe', authService.requireAuth, (req: AuthenticatedRequest, res) => {
+    const endpoint = req.body?.endpoint;
+    if (typeof endpoint !== 'string') {
+      res.status(400).json({ error: 'Invalid endpoint.' });
       return;
     }
-    const userSubs = subscriptionsByUser.get(userId);
-    if (userSubs) {
-      userSubs.delete(endpoint);
-    }
+    dataService.removePushSubscription(req.currentUser!.id, endpoint);
     res.json({ subscribed: false });
   });
 
-  // Schedule or update server-side reminders (deduplicated by dedupeKey)
-  app.post('/api/reminders/schedule', requirePinSession, (req, res) => {
-    const body = req.body ?? {};
-    const list: unknown[] = Array.isArray(body.reminders) ? body.reminders : [body];
-    if (list.length > 50) {
-      res.status(400).json({ error: 'Maximum 50 reminders per batch' });
-      return;
-    }
-
-    const accepted: string[] = [];
-    for (const raw of list) {
-      if (!raw || typeof raw !== 'object') continue;
-      const r = raw as Record<string, unknown>;
-      if (
-        !isValidId(r.id) ||
-        !isValidId(r.userId) ||
-        !isValidId(r.workspaceId) ||
-        !isValidId(r.taskId) ||
-        typeof r.taskTitle !== 'string' ||
-        r.taskTitle.length < 1 ||
-        r.taskTitle.length > 200 ||
-        typeof r.triggerAt !== 'string' ||
-        Number.isNaN(Date.parse(r.triggerAt))
-      ) {
-        continue;
-      }
-
-      const recurrence =
-        r.recurrence === 'daily' || r.recurrence === 'weekly' || r.recurrence === 'monthly'
-          ? r.recurrence
-          : 'none';
-      const status =
-        r.status === 'sent' || r.status === 'snoozed' || r.status === 'dismissed'
-          ? r.status
-          : 'scheduled';
-      const dedupeKey =
-        typeof r.dedupeKey === 'string' && r.dedupeKey.length > 0 && r.dedupeKey.length <= 160
-          ? r.dedupeKey
-          : `${r.taskId}_${r.id}_${r.triggerAt}`;
-
-      remindersById.set(r.id, {
-        id: r.id,
-        userId: r.userId,
-        workspaceId: r.workspaceId,
-        taskId: r.taskId,
-        taskTitle: r.taskTitle,
-        taskPriority: typeof r.taskPriority === 'string' ? r.taskPriority.slice(0, 32) : 'Normal',
-        dueDate: typeof r.dueDate === 'string' ? r.dueDate.slice(0, 40) : undefined,
-        dueTime: typeof r.dueTime === 'string' ? r.dueTime.slice(0, 16) : undefined,
-        triggerAt: r.triggerAt,
-        label: typeof r.label === 'string' ? r.label.slice(0, 80) : undefined,
-        recurrence,
-        status,
-        dedupeKey,
-      });
-      accepted.push(r.id);
-    }
-
-    res.json({ scheduledCount: accepted.length, ids: accepted });
-  });
-
-  // Cancel a scheduled reminder
-  app.delete('/api/reminders/:id', requirePinSession, (req, res) => {
-    const id = req.params.id;
-    const userId = req.query.userId;
-    if (!isValidId(id)) {
-      res.status(400).json({ error: 'Invalid reminder ID' });
-      return;
-    }
-    const existing = remindersById.get(id);
-    if (existing && typeof userId === 'string' && existing.userId !== userId) {
-      res.status(403).json({ error: 'Forbidden' });
-      return;
-    }
-    remindersById.delete(id);
-    res.json({ deleted: true });
-  });
-
-  // Send immediate test push notification
-  app.post('/api/push/test', requirePinSession, async (req, res) => {
-    const { userId, taskTitle, taskId } = req.body ?? {};
-    if (!isValidId(userId)) {
-      res.status(400).json({ error: 'Invalid userId' });
-      return;
-    }
-    const result = await sendPushToUser(userId, {
-      title: typeof taskTitle === 'string' && taskTitle.trim() ? taskTitle.slice(0, 120) : 'iTask Push Notifications Active',
-      body: 'High priority · Server-side Web Push is connected to this device.',
-      priority: 'High',
-      taskId: typeof taskId === 'string' && isValidId(taskId) ? taskId : '',
-      userId,
-      icon: '/pwa-192x192.png',
-      badge: '/pwa-192x192.png',
-      tag: `itask-test-${Date.now()}`,
+  app.post('/api/push/test', authService.requireAuth, async (req: AuthenticatedRequest, res) => {
+    const result = await reminderService.sendPushToUser(req.currentUser!.id, {
+      title: 'iTask',
+      taskName: 'Notification Check',
+      body: 'Push notifications are active for your account.',
+      taskId: '',
       url: '/',
     });
     res.json(result);
   });
 
-  // Handle Service Worker notification actions (Mark Completed, Snooze 10m, Snooze 1h)
-  app.post('/api/push/action', (req, res) => {
-    const { userId, taskId, reminderId, action } = req.body ?? {};
-    if (
-      !isValidId(userId) ||
-      !isValidId(taskId) ||
-      (action !== 'complete' && action !== 'snooze_10' && action !== 'snooze_60')
-    ) {
-      res.status(400).json({ error: 'Invalid notification action' });
-      return;
-    }
-
-    if (reminderId && isValidId(reminderId)) {
-      const existingReminder = remindersById.get(reminderId);
-      if (existingReminder && existingReminder.userId === userId) {
-        if (action === 'complete') {
-          existingReminder.status = 'dismissed';
-        } else {
-          const mins = action === 'snooze_10' ? 10 : 60;
-          const snoozedAt = new Date(Date.now() + mins * 60_000).toISOString();
-          existingReminder.triggerAt = snoozedAt;
-          existingReminder.status = 'snoozed';
-          existingReminder.dedupeKey = `${existingReminder.taskId}_${existingReminder.id}_${snoozedAt}`;
-        }
-      }
-    }
-
-    const queue = pendingActionsByUser.get(userId) ?? [];
-    queue.push({
-      id: `act_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-      userId,
-      taskId,
-      reminderId: typeof reminderId === 'string' && isValidId(reminderId) ? reminderId : undefined,
-      action,
-      createdAt: new Date().toISOString(),
-    });
-    pendingActionsByUser.set(userId, queue.slice(-50));
-
-    res.json({ ok: true });
+  // Catch-all for unknown API routes so they never fall through to SPA HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
   });
 
-  // Drain pending background notification actions when client opens or reconnects
-  app.get('/api/push/pending-actions', requirePinSession, (req, res) => {
-    const userId = req.query.userId;
-    if (!isValidId(userId)) {
-      res.status(400).json({ error: 'Invalid userId' });
-      return;
-    }
-    const actions = pendingActionsByUser.get(userId) ?? [];
-    pendingActionsByUser.set(userId, []);
-    res.json({ actions });
-  });
-
+  // ---- Frontend Serving (Vite Dev Middleware or Production Static) ----
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
