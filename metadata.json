@@ -1,0 +1,6 @@
+{
+  "name": "iTask – To-do List Software",
+  "description": "Organize. Prioritize. Achieve. Professional task management, team collaboration, scheduled reminders, and installable PWA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
